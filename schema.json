@@ -76,7 +76,7 @@
         "type": "list",
         "name": "主人 ID",
         "default": [],
-        "hint": "允许 /kiss 推送|开|关 的 QQ 号，每行一个。留空=写命令全部禁用（只读的 /kiss 查、工具查询不受影响）；没有内置、没有硬编码"
+        "hint": "允许 /kiss 推送|开|关 的 QQ 号，每行一个。留空 = 不限制（所有人可用）；填了则只认这些号。没有内置、没有硬编码"
       },
       "detail_max_chars": {
         "type": "integer",
@@ -101,13 +101,7 @@
         "type": "list",
         "name": "检查计划",
         "default": ["300"],
-        "hint": "一行一个：300（秒）/ 5m / 2h / */10 * * * * / 0 9,21 * * * / 0 9 * * 1-5 / @daily；# 开头是注释。留空则回落到旧版 check_interval"
-      },
-      "check_interval": {
-        "type": "integer",
-        "name": "旧版检查间隔（秒）",
-        "default": 86400,
-        "hint": "仅当 check_schedule 为空时生效；老配置迁移时会保留你原来的值"
+        "hint": "一行一个：300（秒）/ 5m / 2h / */10 * * * * / 0 9,21 * * * / 0 9 * * 1-5 / @daily；# 开头是注释。留空 = 默认 300 秒"
       },
       "min_check_gap": {
         "type": "integer",
@@ -140,10 +134,10 @@
         "hint": "到点发日报；开启后即使 auto_check 关着也会在日报时间抓一次"
       },
       "daily_push_time": {
-        "type": "string",
+        "type": "list",
         "name": "每日推送时间",
-        "default": "09:00",
-        "hint": "HH:MM 或 cron（如 0 9 * * 1-5）；按 locale.TZ 时区"
+        "default": ["09:00"],
+        "hint": "一行一个：HH:MM 或 cron（如 0 9 * * 1-5）；每天可多个，例如 09:00 / 21:00；按 locale.TZ 时区"
       },
       "daily_push_always": {
         "type": "switch",

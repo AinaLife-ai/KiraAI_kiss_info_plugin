@@ -41,8 +41,8 @@ PLUGIN_ID = "kiss_info_plugin"
 STATE_VERSION = 3
 USER_AGENT = "Mozilla/5.0 (KISS-Info-Bot; +https://github.com/znq19/KiraAI_kiss_info_plugin)"
 
-DEFAULT_CHECK_INTERVAL = 86400
-DEFAULT_SCHEDULE = ["300"]
+DEFAULT_INTERVAL = 300
+DEFAULT_SCHEDULE = [str(DEFAULT_INTERVAL)]
 DEFAULT_SOURCE_POLL = [
     "news=0",
     "cm3d2=15m",
@@ -80,16 +80,16 @@ PUSH_PROMPT_CHANGE = (
     "不要照抄这段说明，也不要把这条当成用户在向你提问；没给的信息不要编。\n\n"
 )
 PUSH_PROMPT_DIGEST = (
-    "【KISS 日报】到今天 {clock} 为止，官网新增 {count} 条。\n"
+    "【KISS 日报】{clock}：自上次日报以来，官网新增 {count} 条。\n"
     "请用你自己的口吻做一个简短日报：日文标题翻成中文，重点说清楚「更新了什么」，链接附在后面。\n"
     "不要照抄这段说明；没给的信息不要编。\n\n"
 )
 PUSH_PROMPT_SNAPSHOT_NEW = (
-    "【KISS 日报·当前最新】到点例行播报。今天新增 {count} 条，下面是当前最新状态。\n"
+    "【KISS 日报·当前最新】到点例行播报。自上次日报以来新增 {count} 条，下面是当前最新状态。\n"
     "请用你自己的口吻简短播报；没有给的信息不要编。\n\n"
 )
 PUSH_PROMPT_SNAPSHOT_SAME = (
-    "【KISS 日报·当前最新】到点例行播报。今天官网没有新内容，以下是当前最新状态。\n"
+    "【KISS 日报·当前最新】到点例行播报。自上次日报以来官网没有新内容，以下是当前最新状态。\n"
     "请用你自己的口吻简短播报；没有给的信息不要编。\n\n"
 )
 
@@ -539,13 +539,12 @@ class _Http:
 def _default_state() -> Dict[str, Any]:
     return {
         "v": STATE_VERSION,
-        "config_v": 0,
         "seq": 0,
         "known": {},
         "sources": {},
         "recent": [],
         "targets": {},
-        "delivery": {"last_digest_date": "", "last_digest_at": 0,
+        "delivery": {"last_digest_slot": 0, "last_digest_at": 0,
                      "last_push_at": 0, "last_push_seq": 0},
     }
 
@@ -583,7 +582,7 @@ class KissInfoPlugin(BasePlugin):
         self._month_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
         self._schedule: List[Any] = []
         self._schedule_errors: List[str] = []
-        self._digest_spec: Optional[CronSpec] = None
+        self._digest_specs: List[CronSpec] = []
         self._digest_errors: List[str] = []
         self._dlc_keys: Set[str] = set()
         self.cache_path: Optional[Path] = None
@@ -621,15 +620,19 @@ class KissInfoPlugin(BasePlugin):
                                           DEFAULT_DETAIL_CHARS, 200, 5000)
 
         self.auto_check = bool(sch.get("auto_check", False))
-        self.check_schedule_raw = self._as_list(sch.get("check_schedule", []))
-        self.check_interval = _safe_int(sch.get("check_interval", DEFAULT_CHECK_INTERVAL),
-                                        DEFAULT_CHECK_INTERVAL, 60, 30 * 86400)
+        self.check_schedule_raw = self._as_list(sch.get("check_schedule", DEFAULT_SCHEDULE))
+        if not isinstance(sch.get("check_schedule"), list):
+            sch["check_schedule"] = list(self.check_schedule_raw)
         self.min_check_gap = _safe_int(sch.get("min_check_gap", 60), 60, 30, 3600)
         self.source_poll_raw = self._as_list(sch.get("source_poll", DEFAULT_SOURCE_POLL))
+        if not isinstance(sch.get("source_poll"), list):
+            sch["source_poll"] = list(self.source_poll_raw)
         self.version_page_max_kb = _safe_int(sch.get("version_page_max_kb", 32), 32, 0, 2048)
         self.tool_cache_ttl = _safe_int(sch.get("tool_cache_ttl", 300), 300, 30, 86400)
         self.daily_push = bool(sch.get("daily_push", False))
-        self.daily_push_time = str(sch.get("daily_push_time", "09:00") or "09:00").strip()
+        self.daily_push_times = self._as_list(sch.get("daily_push_time", ["09:00"])) or ["09:00"]
+        if not isinstance(sch.get("daily_push_time"), list):
+            sch["daily_push_time"] = list(self.daily_push_times)
         self.daily_push_always = bool(sch.get("daily_push_always", False))
         self.digest_coalesce = _safe_int(sch.get("digest_coalesce_sec", 300), 300, 0, 86400)
 
@@ -640,9 +643,9 @@ class KissInfoPlugin(BasePlugin):
         self._schedule, self._schedule_errors = parse_schedule(
             self.check_schedule_raw, minimum=self.min_check_gap)
         if not self._schedule:
-            self._schedule = [IntervalLine(max(self.check_interval, self.min_check_gap), "check_interval")]
+            self._schedule = [IntervalLine(max(DEFAULT_INTERVAL, self.min_check_gap), "default")]
         self._min_interval = min(
-            [s.seconds for s in self._schedule if isinstance(s, IntervalLine)] or [self.check_interval]
+            [s.seconds for s in self._schedule if isinstance(s, IntervalLine)] or [DEFAULT_INTERVAL]
         )
 
         # 按源节流
@@ -668,13 +671,13 @@ class KissInfoPlugin(BasePlugin):
             self._source_gap[key] = gap
 
         # 日报时间
-        self._digest_spec = None
+        self._digest_specs = []
         self._digest_errors = []
-        try:
-            self._digest_spec = CronSpec.parse(self.daily_push_time)
-        except ScheduleError as exc:
-            self._digest_errors.append(f"daily_push_time: {exc}")
-            self._digest_spec = None
+        for line in self.daily_push_times:
+            try:
+                self._digest_specs.append(CronSpec.parse(line))
+            except ScheduleError as exc:
+                self._digest_errors.append(f"daily_push_time {line!r}: {exc}")
 
     def _tz(self):
         try:
@@ -705,7 +708,6 @@ class KissInfoPlugin(BasePlugin):
         self.legacy_cache_path = base / "kiss_info_cache.json"
         self._state = await asyncio.to_thread(self._load_state)
         self._sem = asyncio.Semaphore(4)
-        self._apply_config_migration()
         self._sync_targets()
         self._recompute_timers(initial=True)
         self._refresh_dlc_keys()
@@ -713,7 +715,7 @@ class KissInfoPlugin(BasePlugin):
             "[kiss-info] v2.0.0 loaded | llm_tool=%s cmd=%s auto=%s schedule=%s "
             "daily=%s@%s(always=%s) push=%s depth=%s sources=%s targets=%s",
             self.enable_llm_tool, self.enable_command, self.auto_check,
-            self._schedule_preview(), self.daily_push, self.daily_push_time,
+            self._schedule_preview(), self.daily_push, "/".join(self.daily_push_times),
             self.daily_push_always, self.push_mode, self.content_depth,
             self.source_keys, self.push_targets,
         )
@@ -793,7 +795,6 @@ class KissInfoPlugin(BasePlugin):
                         src["delivered_date"] = data.get("date") or ""
                 state["delivery"]["last_digest_at"] = now
                 logger.info("[kiss-info] 已从 v1 缓存迁移为 v3 状态（不重推历史）")
-        state["config_v"] = 1
         return state
 
     @staticmethod
@@ -830,6 +831,14 @@ class KissInfoPlugin(BasePlugin):
             state["sources"] = {}
         if not isinstance(state.get("delivery"), dict):
             state["delivery"] = _default_state()["delivery"]
+        state.pop("config_v", None)
+        delivery = state["delivery"]
+        delivery.setdefault("last_digest_slot", 0)
+        delivery.pop("last_digest_date", None)
+        for target in state["targets"].values():
+            if isinstance(target, dict):
+                target.setdefault("last_digest_slot", 0)
+                target.pop("last_digest_date", None)
         state["seq"] = int(state.get("seq") or 0)
         state["v"] = STATE_VERSION
         return state
@@ -873,24 +882,12 @@ class KissInfoPlugin(BasePlugin):
             if isinstance(src, dict):
                 src["items"] = (src.get("items") or [])[:30]
 
-    def _apply_config_migration(self) -> None:
-        """One-time: preserve an explicit v1 check_interval, then honour check_schedule."""
-        if int(self._state.get("config_v") or 0) >= 2:
-            return
-        if self.check_interval != DEFAULT_CHECK_INTERVAL and \
-                [x.strip() for x in self.check_schedule_raw] == DEFAULT_SCHEDULE:
-            self._schedule = [IntervalLine(max(self.check_interval, self.min_check_gap), "check_interval")]
-            self._min_interval = self._schedule[0].seconds
-            logger.info(f"[kiss-info] 迁移旧配置 check_interval={self.check_interval}s")
-        self._state["config_v"] = 2
-        self._dirty = True
-
     def _sync_targets(self) -> None:
         targets = self._state.setdefault("targets", {})
         for target in self.push_targets:
             if target not in targets:
                 targets[target] = {"last_seq": int(self._state.get("seq") or 0),
-                                   "last_digest_date": "", "last_ok": 0}
+                                   "last_digest_slot": 0, "last_ok": 0}
         # drop targets no longer configured? keep them harmless; prune only unknown keys
         for target in list(targets):
             if target not in self.push_targets and not targets[target].get("last_seq"):
@@ -926,25 +923,44 @@ class KissInfoPlugin(BasePlugin):
             candidates.append(min(cron_times))
         if intervals:
             candidates.append(now + min(intervals))
-        return min(candidates) if candidates else now + max(self.check_interval, self.min_check_gap)
+        return min(candidates) if candidates else now + max(DEFAULT_INTERVAL, self.min_check_gap)
 
     def _next_digest_fire(self, now: float) -> float:
-        if not self.daily_push or self._digest_spec is None:
-            return float("inf")
-        try:
-            return self._digest_spec.next_after(now, self._tz())
-        except ScheduleError:
-            return float("inf")
-
-    def _init_digest_timer(self, now: float) -> float:
-        if not self.daily_push or self._digest_spec is None:
+        if not self.daily_push or not self._digest_specs:
             return float("inf")
         tz = self._tz()
-        prev = prev_fire(self._digest_spec, now, tz)
-        today = self._today(now)
-        if prev is not None and self._today(prev) == today and \
-                self._state["delivery"].get("last_digest_date") != today:
-            return now
+        times = []
+        for spec in self._digest_specs:
+            try:
+                times.append(spec.next_after(now, tz))
+            except ScheduleError:
+                continue
+        return min(times) if times else float("inf")
+
+    def _latest_digest_slot(self, now: float) -> Optional[float]:
+        tz = self._tz()
+        latest = None
+        for spec in self._digest_specs:
+            p = prev_fire(spec, now, tz)
+            if p is not None and (latest is None or p > latest):
+                latest = p
+        return latest
+
+    def _init_digest_timer(self, now: float) -> float:
+        if not self.daily_push or not self._digest_specs:
+            return float("inf")
+        latest = self._latest_digest_slot(now)
+        if latest is not None and self._today(latest) == self._today(now):
+            slot_key = int(latest)
+            delivery = self._state["delivery"]
+            targets = self._state.get("targets") or {}
+            done_global = int(delivery.get("last_digest_slot") or 0) >= slot_key
+            done_targets = all(
+                int((targets.get(t) or {}).get("last_digest_slot") or 0) >= slot_key
+                for t in self.push_targets
+            )
+            if not done_global or not done_targets:
+                return now
         return self._next_digest_fire(now)
 
     def _recompute_timers(self, initial: bool = False) -> None:
@@ -1300,7 +1316,7 @@ class KissInfoPlugin(BasePlugin):
         failed = False
         for target in targets:
             meta = self._state["targets"].setdefault(
-                target, {"last_seq": int(self._state.get("seq") or 0), "last_digest_date": ""})
+                target, {"last_seq": int(self._state.get("seq") or 0), "last_digest_slot": 0})
             last_seq = int(meta.get("last_seq") or 0)
             items = [i for i in self._state.get("recent") or [] if int(i.get("seq") or 0) > last_seq]
             if not items:
@@ -1441,15 +1457,19 @@ class KissInfoPlugin(BasePlugin):
 
     async def _run_digest(self, now: float) -> bool:
         delivery = self._state["delivery"]
-        today = self._today(now)
         targets = [t for t in self.push_targets if t]
+        slot = self._latest_digest_slot(now)
+        if slot is None or self._today(slot) != self._today(now):
+            return True
+        slot_key = int(slot)
         if not targets:
-            delivery["last_digest_date"] = today
+            delivery["last_digest_slot"] = slot_key
             delivery["last_digest_at"] = int(now)
             self._dirty = True
             return True
-        if delivery.get("last_digest_date") == today and \
-                all((self._state["targets"].get(t) or {}).get("last_digest_date") == today for t in targets):
+        if int(delivery.get("last_digest_slot") or 0) >= slot_key and \
+                all(int((self._state["targets"].get(t) or {}).get("last_digest_slot") or 0) >= slot_key
+                    for t in targets):
             return True
         self._sync_targets()
         if self.auto_check and not self.daily_push_always:
@@ -1485,36 +1505,38 @@ class KissInfoPlugin(BasePlugin):
         new_version_sources = {i.get("source") for i in recent if i.get("kind") == "version"}
         count = len(recent)
         if self.daily_push_always:
-            text = self._format_snapshot(now, new_keys, new_version_sources)
+            text = self._format_snapshot(slot, new_keys, new_version_sources)
             prompt = (PUSH_PROMPT_SNAPSHOT_NEW if count else PUSH_PROMPT_SNAPSHOT_SAME).format(count=count) + text
             body = text
             kind = "digest"
         else:
             if not recent:
-                delivery["last_digest_date"] = today
+                delivery["last_digest_slot"] = slot_key
                 delivery["last_digest_at"] = int(now)
                 for target in targets:
                     meta = self._state["targets"].setdefault(
-                        target, {"last_seq": int(self._state.get("seq") or 0), "last_digest_date": ""})
-                    meta["last_digest_date"] = today
+                        target, {"last_seq": int(self._state.get("seq") or 0), "last_digest_slot": 0})
+                    meta["last_digest_slot"] = slot_key
                 self._dirty = True
-                logger.info("[kiss-info] digest: no new items, skipped")
+                logger.info("[kiss-info] digest slot %s: no new items, skipped",
+                            self._dt(slot).strftime("%m-%d %H:%M"))
                 return True
             count = len(recent)
-            text = self._format_digest_items(recent)
-            prompt = PUSH_PROMPT_DIGEST.format(clock=self._dt(now).strftime("%H:%M"), count=count) + text
+            text = self._format_digest_items(recent, slot)
+            prompt = PUSH_PROMPT_DIGEST.format(clock=self._dt(slot).strftime("%H:%M"), count=count) + text
             body = text
             kind = "digest"
 
         sent_any = False
         failed = False
         for target in targets:
-            meta = self._state["targets"].setdefault(target, {"last_seq": 0, "last_digest_date": ""})
-            if meta.get("last_digest_date") == today:
+            meta = self._state["targets"].setdefault(
+                target, {"last_seq": 0, "last_digest_slot": 0})
+            if int(meta.get("last_digest_slot") or 0) >= slot_key:
                 continue
             ok = await self._deliver(target, body, kind=kind, prompt=prompt)
             if ok:
-                meta["last_digest_date"] = today
+                meta["last_digest_slot"] = slot_key
                 meta["last_ok"] = int(now)
                 # 日报也是投递通道：推进水位，避免之后又当“新增”推一遍
                 meta["last_seq"] = max(int(meta.get("last_seq") or 0),
@@ -1525,9 +1547,12 @@ class KissInfoPlugin(BasePlugin):
         if sent_any:
             self._state["delivery"]["last_push_at"] = int(now)
             self._dirty = True
-        complete = all((self._state["targets"].get(t) or {}).get("last_digest_date") == today for t in targets)
+        complete = all(
+            int((self._state["targets"].get(t) or {}).get("last_digest_slot") or 0) >= slot_key
+            for t in targets
+        )
         if complete:
-            delivery["last_digest_date"] = today
+            delivery["last_digest_slot"] = slot_key
             delivery["last_digest_at"] = int(now)
             self._dirty = True
         elif failed:
@@ -1536,8 +1561,9 @@ class KissInfoPlugin(BasePlugin):
             await self._save_state()
         return complete
 
-    def _format_digest_items(self, items: List[Dict[str, Any]]) -> str:
-        lines = [f"【KISS 日报 {self._dt().strftime('%m-%d')}】今天新增 {len(items)} 条："]
+    def _format_digest_items(self, items: List[Dict[str, Any]], slot: Optional[float] = None) -> str:
+        when = self._dt(slot) if slot else self._dt()
+        lines = [f"【KISS 日报 {when.strftime('%m-%d %H:%M')}】自上次日报以来新增 {len(items)} 条："]
         for item in items[:self.max_items_per_push]:
             if item.get("kind") == "version":
                 lines.append(f"· [版本] {item.get('name')} {item.get('old')} → {item.get('new')}"
@@ -1552,10 +1578,10 @@ class KissInfoPlugin(BasePlugin):
             lines.append(f"…另有 {len(items) - self.max_items_per_push} 条")
         return "\n".join(lines)
 
-    def _format_snapshot(self, now: float, new_keys: Set[str],
+    def _format_snapshot(self, slot: float, new_keys: Set[str],
                          new_version_sources: Optional[Set[str]] = None) -> str:
         new_version_sources = new_version_sources or set()
-        lines = [f"【KISS 日报·当前最新 {self._dt(now).strftime('%m-%d')}】"]
+        lines = [f"【KISS 日报·当前最新 {self._dt(slot).strftime('%m-%d %H:%M')}】"]
         for key in self.source_keys:
             if SOURCES[key]["kind"] != "version":
                 continue
@@ -1898,13 +1924,13 @@ class KissInfoPlugin(BasePlugin):
     def _status_text(self) -> str:
         lines = ["KISS 情报 v2.0.0"]
         lines.append(f"启用：{'是' if self.enabled else '否'}｜自动检查：{'是' if self.auto_check else '否'}"
-                     f"｜日报：{'每天 ' + self.daily_push_time if self.daily_push else '关'}"
+                     f"｜日报：{'每天 ' + ' / '.join(self.daily_push_times) if self.daily_push else '关'}"
                      f"{'（always）' if self.daily_push and self.daily_push_always else ''}")
         now = time.time()
         if self.auto_check and self._task:
             nxt = self._next_round_at if self._next_round_at > now else now
             lines.append(f"下次检查：{self._stamp(nxt)}")
-        if self.daily_push and self._digest_spec:
+        if self.daily_push and self._digest_specs:
             nxt = self._next_digest_at if self._next_digest_at > now else now
             lines.append(f"下次日报：{self._stamp(nxt)}")
         for key in self.source_keys:
@@ -1925,8 +1951,9 @@ class KissInfoPlugin(BasePlugin):
         if self.push_targets:
             for t in self.push_targets:
                 meta = self._state["targets"].get(t) or {}
+                slot = int(meta.get("last_digest_slot") or 0)
                 lines.append(f"- {t}：已送到 seq={meta.get('last_seq', 0)}"
-                             f"｜日报 {meta.get('last_digest_date') or '-'}")
+                             f"｜日报 {self._stamp(float(slot)) if slot else '-'}")
         if self._schedule_errors or self._digest_errors:
             lines.append("配置问题：" + "；".join((self._schedule_errors + self._digest_errors)[:5]))
         return "\n".join(lines)
@@ -1937,7 +1964,7 @@ class KissInfoPlugin(BasePlugin):
             main_sec = self.plugin_cfg.setdefault("section_main", {})
             sch_sec = self.plugin_cfg.setdefault("section_schedule", {})
             for key, value in updates.items():
-                if key in ("auto_check", "check_interval", "check_schedule", "daily_push"):
+                if key in ("auto_check", "check_schedule", "daily_push"):
                     sch_sec[key] = value
                 else:
                     main_sec[key] = value
