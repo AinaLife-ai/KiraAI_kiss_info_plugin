@@ -1130,7 +1130,8 @@ class KissInfoPlugin(BasePlugin):
                 for item in items:
                     item = dict(item)
                     item.update({"seq": self._next_seq(), "kind": "blog",
-                                 "first_seen": now_i, "dlc": item["key"] in self._dlc_keys})
+                                 "first_seen": now_i,
+                                 "dlc": key == "dlc_shop" or item["key"] in self._dlc_keys})
                     self._state["recent"].append(item)
                 self._dirty = True
                 return len(items)
@@ -1149,7 +1150,7 @@ class KissInfoPlugin(BasePlugin):
                 "seq": self._next_seq(),
                 "kind": "blog",
                 "first_seen": int(now),
-                "dlc": item["key"] in dlc_keys,
+                "dlc": key == "dlc_shop" or item["key"] in dlc_keys,
             })
             self._state["recent"].append(item)
             new_count += 1
@@ -1172,6 +1173,16 @@ class KissInfoPlugin(BasePlugin):
         t0 = time.time()
         snaps = await asyncio.gather(*(self._source_snapshot(k) for k in due))
         snaps = sorted(snaps, key=lambda s: 0 if s.get("key") == "dlc_shop" else 1)
+        # DLC 归类：news 出现新条目时，按需刷一次 DLC 分类页（只在有变化时，81KB）
+        news_snap = next((s for s in snaps if s.get("key") == "news" and not s.get("error")), None)
+        if news_snap and "dlc_shop" in self.source_keys and "dlc_shop" not in due:
+            fresh = [i for i in (news_snap.get("items") or [])
+                     if i.get("key") and i["key"] not in self._state["known"]]
+            if fresh:
+                dlc_snap = await self._source_snapshot("dlc_shop")
+                if not dlc_snap.get("error"):
+                    snaps.append(dlc_snap)
+                    snaps.sort(key=lambda s: 0 if s.get("key") == "dlc_shop" else 1)
         new_total = 0
         ok = err = 0
         for snap in snaps:
