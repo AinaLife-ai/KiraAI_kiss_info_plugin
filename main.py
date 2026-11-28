@@ -1,26 +1,13 @@
 # -*- coding: utf-8 -*-
-"""
-KISS 官方情报插件（kiss_info_plugin）v1.0.1
+"""KISS 官方情报插件（kiss_info_plugin）v2.0.0
 
-- 抓取 KISS 官网，获取 COM3D2/CM3D2/CRC3D/CR EditSystem 最新版本、公告、活动、DLC
-- 轻量 HTTP 抓取 + 正则解析，只提取关键字段，不把整页 HTML 丢给 LLM
-- 本地缓存增量比对：命中缓存零 token 秒回，无变化不重复抓取
-- 两级深度：brief=只版本号/标题，full=含链接等更多细节
-- 入口：LLM 工具 kiss_info_query（默认开）+ /kiss 命令（默认关）
+- 检测：博客列表页 /kiss/（动态、9 条）+ 四个版本页；diary 翻页只做回补
+- 调度：秒数 / 单位 / cron 列表 + 按源节流 + 每天固定日报
+- 推送：逐条稳定 ID diff，只推新增；失败重试；重启不重推
+- 细查：工具 kiss_info_query 支持 month / source / keyword / detail，命令 /kiss 看
+- 不注入 system prompt；工具输出确定性；不改前缀缓存
 
-v1.0.1 变更（兼容 + 稳定性，功能语义不变）
-  1. 修正 3.0/2.x 下两个不存在的 API 调用：`ctx.send_to` → `ctx.send_message_chain`、
-     `event.reply` → `ctx.send_message_chain(event.session.sid, …)`
-     （此前自动推送推不出去、命令一条回复都发不出来，异常被吞）
-  2. 修正 `event.user_id` 取不到发送者导致命令主人校验恒为假；改用 `event.message.sender.user_id`
-  3. 抓取/缓存 I/O 全部移出事件循环（asyncio.to_thread），多源并发抓取
-     （原先 6 个源串行阻塞，最坏可卡住事件循环 ~100s）
-  4. 缓存改为**结构化数据**（零 token 秒回且内容保真）；老格式自动升级
-     （旧格式命中时只回一行拼接串，版本-only 源还会显示 `date=None`）
-  5. 自动检查任务纳入生命周期（terminate 取消、禁用即停、配置改动即时生效）；
-     抓取失败只在日志与工具输出里体现，不再每轮推送给群
-  6. 推送/开关命令真正落到插件配置文件（此前写进了没人读的 kiss_info_config.json）
-  7. depth=full 现在真的更详细（更多条目 + 原文链接）；schema/manifest 补全
+兼容 KiraAI 2.29.7+（3.1.2 / 3.3.0 / 3.4.0 主测）。
 """
 from __future__ import annotations
 
@@ -28,12 +15,21 @@ import asyncio
 import html as _html
 import inspect
 import json
+import os
+import random
 import re
 import time
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+try:
+    import httpx
+except Exception:  # pragma: no cover - httpx 是框架依赖，缺失时回落 urllib
+    httpx = None
 
 from core.plugin import BasePlugin, logger, on, Priority, register
 from core.chat import MessageChain, User, Group
@@ -42,34 +38,272 @@ from core.chat.message_utils import KiraMessageEvent, KiraMessageBatchEvent, Kir
 from core.utils.path_utils import get_config_path
 
 PLUGIN_ID = "kiss_info_plugin"
-OWNER_ID = "769690776"          # 紫小贱：命令里的主人校验保留原设计
-CACHE_VERSION = 2               # 结构化缓存；旧版本字符串缓存自动升级
+STATE_VERSION = 3
+USER_AGENT = "Mozilla/5.0 (KISS-Info-Bot; +https://github.com/znq19/KiraAI_kiss_info_plugin)"
 
-# ============ 数据源定义 ============
-SOURCES = {
-    "cm3d2": {"name": "CM3D2", "url": "https://www.kisskiss.tv/cm3d2/update.php", "type": "update"},
-    "com3d2": {"name": "COM3D2&2.5", "url": "https://com3d2.jp/update/", "type": "update"},
-    "crc3d": {"name": "CRC3D", "url": "https://crc3d3.jp/", "type": "news"},
-    "cres": {"name": "CR EditSystem", "url": "https://cr-edit.jp/update", "type": "update"},
-    "news": {"name": "KISS公告", "url": "https://www.kisskiss.tv/kiss/diary.php", "type": "news"},
-    "dlc_shop": {"name": "DLC商店", "url": "https://www.kisskiss.tv/kiss/diary.php?category=DLC", "type": "news"},
-}
+DEFAULT_CHECK_INTERVAL = 86400
+DEFAULT_SCHEDULE = ["300"]
+DEFAULT_SOURCE_POLL = [
+    "news=0",
+    "cm3d2=15m",
+    "com3d2=15m",
+    "crc3d=15m",
+    "cres=15m",
+    "dlc_shop=15m",
+]
 
-DEFAULT_COMMANDS = ["/kiss"]
 MAX_ITEMS_BRIEF = 5
 MAX_ITEMS_FULL = 12
-BODY_ITEMS_FULL = 3            # full 深度下，每源抓几篇正文摘要
-BODY_EXCERPT_CHARS = 400       # 单篇正文摘要上限（控 token）
+BODY_ITEMS_FULL = 3
+BODY_EXCERPT_CHARS = 400
+DEFAULT_DETAIL_CHARS = 1200
+HISTORY_MAX_PAGES = 10
+RECENT_MAX = 200
+KNOWN_MAX = 2000
 
-# bot 播报用的引导语：把情报交给模型，让它用自己的人设口吻说出来
-PUSH_PROMPT = (
-    "【系统定时检查】下面是 KISS 官网的最新情报，请你**用你自己的口吻**转述给这个会话里的人们"
-    "（日文标题可以顺手翻成中文、版本号与日期要点清楚，别照抄这段系统说明）：\n\n"
+BLOG_URL = "https://www.kisskiss.tv/kiss/"
+DLC_URL = "https://www.kisskiss.tv/kiss/diary.php?category=DLC"
+DIARY_URL = "https://www.kisskiss.tv/kiss/diary.php"
+
+SOURCES: Dict[str, Dict[str, str]] = {
+    "cm3d2": {"name": "CM3D2", "url": "https://www.kisskiss.tv/cm3d2/update.php", "kind": "version"},
+    "com3d2": {"name": "COM3D2&2.5", "url": "https://com3d2.jp/update/", "kind": "version"},
+    "crc3d": {"name": "CRC3D", "url": "https://crc3d3.jp/update/", "kind": "version"},
+    "cres": {"name": "CR EditSystem", "url": "https://cr-edit.jp/update/", "kind": "version"},
+    "news": {"name": "KISS公告", "url": BLOG_URL, "kind": "blog"},
+    "dlc_shop": {"name": "DLC商店", "url": DLC_URL, "kind": "blog"},
+}
+
+PUSH_PROMPT_CHANGE = (
+    "【KISS 官网自动推送】以下是你盯的 KISS 官网刚更新的内容。\n"
+    "请用你自己的口吻转述给这个会话：日文标题翻成中文，版本号、日期、链接讲清楚。\n"
+    "不要照抄这段说明，也不要把这条当成用户在向你提问；没给的信息不要编。\n\n"
+)
+PUSH_PROMPT_DIGEST = (
+    "【KISS 日报】到今天 {clock} 为止，官网新增 {count} 条。\n"
+    "请用你自己的口吻做一个简短日报：日文标题翻成中文，重点说清楚「更新了什么」，链接附在后面。\n"
+    "不要照抄这段说明；没给的信息不要编。\n\n"
+)
+PUSH_PROMPT_SNAPSHOT_NEW = (
+    "【KISS 日报·当前最新】到点例行播报。今天新增 {count} 条，下面是当前最新状态。\n"
+    "请用你自己的口吻简短播报；没有给的信息不要编。\n\n"
+)
+PUSH_PROMPT_SNAPSHOT_SAME = (
+    "【KISS 日报·当前最新】到点例行播报。今天官网没有新内容，以下是当前最新状态。\n"
+    "请用你自己的口吻简短播报；没有给的信息不要编。\n\n"
 )
 
+ALIASES = {
+    "@hourly": "0 * * * *",
+    "@daily": "0 0 * * *",
+    "@midnight": "0 0 * * *",
+    "@weekly": "0 0 * * 0",
+    "@monthly": "0 0 1 * *",
+    "@yearly": "0 0 1 1 *",
+    "@annually": "0 0 1 1 *",
+}
+UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+
+
+# ============================================================================
+# 调度：秒数 / 单位 / cron
+# ============================================================================
+
+class ScheduleError(ValueError):
+    pass
+
+
+def _parse_field(text: str, lo: int, hi: int, *, name: str) -> Tuple[Set[int], bool]:
+    text = (text or "").strip()
+    if not text:
+        raise ScheduleError(f"{name} 字段为空")
+    if text == "*":
+        return set(range(lo, hi + 1)), False
+    values: Set[int] = set()
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            raise ScheduleError(f"{name} 字段有多余逗号")
+        step = 1
+        if "/" in part:
+            base, _, step_s = part.partition("/")
+            try:
+                step = int(step_s)
+            except ValueError:
+                raise ScheduleError(f"{name} 步长不是整数: {part}")
+            if step <= 0:
+                raise ScheduleError(f"{name} 步长必须为正: {part}")
+        else:
+            base = part
+        if base == "*":
+            start, end = lo, hi
+        elif "-" in base:
+            a, _, b = base.partition("-")
+            try:
+                start, end = int(a), int(b)
+            except ValueError:
+                raise ScheduleError(f"{name} 范围不是整数: {part}")
+        else:
+            if step != 1:
+                try:
+                    start = int(base)
+                except ValueError:
+                    raise ScheduleError(f"{name} 不是整数: {part}")
+                end = hi
+            else:
+                try:
+                    v = int(base)
+                except ValueError:
+                    raise ScheduleError(f"{name} 不是整数: {part}")
+                values.add(v)
+                continue
+        if start > end:
+            raise ScheduleError(f"{name} 范围起点大于终点: {part}")
+        values.update(range(start, end + 1, step))
+    for v in values:
+        if not (lo <= v <= hi):
+            raise ScheduleError(f"{name} 取值 {v} 超出 {lo}-{hi}")
+    return values, True
+
+
+@dataclass(frozen=True)
+class CronSpec:
+    minutes: frozenset
+    hours: frozenset
+    doms: frozenset
+    months: frozenset
+    dows: frozenset
+    dom_restricted: bool
+    dow_restricted: bool
+    source: str
+
+    @classmethod
+    def parse(cls, text: str) -> "CronSpec":
+        raw = (text or "").strip()
+        if not raw:
+            raise ScheduleError("空表达式")
+        raw = ALIASES.get(raw.lower(), raw)
+        fields = raw.split()
+        if len(fields) == 5:
+            m, h, dom, mon, dow = fields
+        elif len(fields) == 1 and ":" in fields[0]:
+            hh, _, mm = fields[0].partition(":")
+            m, h, dom, mon, dow = mm, hh, "*", "*", "*"
+        else:
+            raise ScheduleError(f"cron 需要 5 段（分 时 日 月 周），或用 HH:MM：{text!r}")
+        minutes, _ = _parse_field(m, 0, 59, name="分钟")
+        hours, _ = _parse_field(h, 0, 23, name="小时")
+        doms, dom_r = _parse_field(dom, 1, 31, name="日")
+        months, _ = _parse_field(mon, 1, 12, name="月")
+        dows_raw, dow_r = _parse_field(dow, 0, 7, name="星期")
+        dows = {0 if d == 7 else d for d in dows_raw}
+        return cls(frozenset(minutes), frozenset(hours), frozenset(doms),
+                   frozenset(months), frozenset(dows), dom_r, dow_r, raw)
+
+    def _day_matches(self, dt: datetime) -> bool:
+        if dt.month not in self.months:
+            return False
+        dom_ok = dt.day in self.doms
+        dow_ok = (dt.weekday() + 1) % 7 in self.dows
+        if self.dom_restricted and self.dow_restricted:
+            return dom_ok or dow_ok
+        if self.dom_restricted:
+            return dom_ok
+        if self.dow_restricted:
+            return dow_ok
+        return True
+
+    def next_after(self, ts: float, tz=None, *, max_days: int = 366 * 5) -> float:
+        base = datetime.fromtimestamp(ts, tz)
+        base = base.replace(second=0, microsecond=0) + timedelta(minutes=1)
+        day = base
+        hours = sorted(self.hours)
+        minutes = sorted(self.minutes)
+        for _ in range(max_days):
+            if self._day_matches(day):
+                for h in hours:
+                    if h < day.hour:
+                        continue
+                    for mi in minutes:
+                        if h == day.hour and mi < day.minute:
+                            continue
+                        cand = day.replace(hour=h, minute=mi, second=0, microsecond=0)
+                        if cand >= base:
+                            return cand.timestamp()
+            day = (day + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        raise ScheduleError(f"未来 {max_days} 天内没有触发点：{self.source}")
+
+
+@dataclass(frozen=True)
+class IntervalLine:
+    seconds: int
+    source: str
+
+
+def parse_interval(text: str, *, minimum: int = 60) -> int:
+    raw = (text or "").strip().lower()
+    if not raw:
+        raise ScheduleError("空间隔")
+    unit = 1
+    if raw[-1] in UNITS:
+        unit = UNITS[raw[-1]]
+        raw = raw[:-1]
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ScheduleError(f"不是合法秒数/间隔: {text!r}")
+    if value <= 0:
+        raise ScheduleError(f"间隔必须为正: {text!r}")
+    seconds = int(round(value * unit))
+    if seconds < minimum:
+        raise ScheduleError(f"间隔 {seconds}s 小于最小 {minimum}s")
+    return seconds
+
+
+def parse_schedule_line(line: str, minimum: int = 60):
+    text = (line or "").strip()
+    if not text or text.startswith("#"):
+        return None
+    low = text.lower()
+    if low[-1:] in UNITS or low.replace(".", "", 1).isdigit():
+        return IntervalLine(parse_interval(text, minimum=minimum), text)
+    return CronSpec.parse(text)
+
+
+def parse_schedule(lines: Iterable[str], minimum: int = 60):
+    specs, errors = [], []
+    for line in lines:
+        try:
+            spec = parse_schedule_line(line, minimum=minimum)
+        except ScheduleError as exc:
+            errors.append(f"{line!r}: {exc}")
+            continue
+        if spec is not None:
+            specs.append(spec)
+    return specs, errors
+
+
+def prev_fire(spec: CronSpec, now: float, tz=None, *, max_iter: int = 64) -> Optional[float]:
+    """Last fire at or before now (best-effort, capped)."""
+    t = now - 86400 * 2
+    last = None
+    for _ in range(max_iter):
+        try:
+            nxt = spec.next_after(t, tz)
+        except ScheduleError:
+            return last
+        if nxt > now:
+            break
+        last = nxt
+        t = nxt
+    return last
+
+
+# ============================================================================
+# 文本与解析
+# ============================================================================
 
 def _decode(raw: bytes, charset: Optional[str]) -> str:
-    """按页面声明的编码解码，失败再退 utf-8 / cp932（避免 Shift-JIS 页面变乱码）。"""
     for enc in (charset, "utf-8", "cp932"):
         if not enc:
             continue
@@ -80,104 +314,12 @@ def _decode(raw: bytes, charset: Optional[str]) -> str:
     return raw.decode("utf-8", errors="ignore")
 
 
-def _fetch(url: str, timeout: int = 5) -> Optional[str]:
-    """轻量抓取页面，失败重试 2 次（同步函数，调用方一律走线程池）。"""
-    for attempt in range(3):
-        try:
-            req = urllib.request.Request(
-                url, headers={"User-Agent": "Mozilla/5.0 (KISS-Info-Bot)"}
-            )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                try:
-                    charset = resp.headers.get_content_charset()
-                except Exception:
-                    charset = None
-                return _decode(resp.read(), charset)
-        except Exception:
-            if attempt == 2:
-                return None
-            time.sleep(1)
-    return None
+def _charset(content_type: str) -> Optional[str]:
+    m = re.search(r"charset=([\w\-]+)", content_type or "", re.I)
+    return m.group(1) if m else None
 
 
-def _parse_update(html: Optional[str]) -> dict:
-    """解析更新页，提取版本号和日期。"""
-    if not html:
-        return {}
-    versions = re.findall(r"Ver\.?\s*(\d+\.\d+(?:\.\d+)?)", html, re.IGNORECASE)
-    dates = re.findall(r"(\d{4})[/年.](\d{1,2})[/月.](\d{1,2})", html)
-    latest = versions[0] if versions else None
-    latest_date = None
-    if dates:
-        y, m, d = dates[0]
-        latest_date = f"{y}-{m.zfill(2)}-{d.zfill(2)}"
-    return {"version": latest, "date": latest_date}
-
-
-def _parse_news(html: Optional[str]) -> List[dict]:
-    """解析公告/新闻页，提取标题、日期与链接。"""
-    if not html:
-        return []
-    items = []
-    for m in re.finditer(
-        r'<table class="blog_frame_top">.*?<th[^>]*>([^<]+)</th>.*?<td[^>]*>.*?<a[^>]*href="([^"]*)"[^>]*>([^<]+)</a>',
-        html, re.S | re.I,
-    ):
-        date_raw = m.group(1).strip()
-        href = m.group(2).strip()
-        title = _html.unescape(m.group(3)).strip()     # 页面里会有 &amp; 之类实体
-        dm = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日", date_raw)
-        if dm:
-            y, mo, d = dm.groups()
-            date = f"{y}-{mo.zfill(2)}-{d.zfill(2)}"
-        else:
-            date = date_raw
-        items.append({"date": date, "title": title, "link": href})
-    if items:
-        return items
-    # 兜底：老结构（无 href 也能出标题）
-    for m in re.finditer(
-        r'<table class="blog_frame_top">.*?<th[^>]*>([^<]+)</th>.*?<td[^>]*>.*?<a[^>]*>([^<]+)</a>',
-        html, re.S | re.I,
-    ):
-        date_raw = m.group(1).strip()
-        title = _html.unescape(m.group(2)).strip()
-        dm = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日", date_raw)
-        date = f"{dm.group(1)}-{dm.group(2).zfill(2)}-{dm.group(3).zfill(2)}" if dm else date_raw
-        items.append({"date": date, "title": title})
-    return items
-
-
-def _parse_crc3d(html: Optional[str]) -> List[dict]:
-    """解析 CRC3D 官网 NEWS 板块。"""
-    if not html:
-        return []
-    items = []
-    pattern = re.findall(
-        r"(\d{4})[年/.](\d{1,2})[月/.](\d{1,2})[日]?\s*([^<\n]{5,80})", html
-    )
-    for y, m, d, title in pattern[:10]:
-        items.append({"date": f"{y}-{m.zfill(2)}-{d.zfill(2)}", "title": title.strip()})
-    return items
-
-
-def _fetch_source(key: str, timeout: int) -> dict:
-    """抓取并解析单个数据源（同步，调用方走线程池）。"""
-    src = SOURCES[key]
-    html = _fetch(src["url"], timeout)
-    if html is None:
-        return {"source": key, "name": src["name"], "error": "抓取失败"}
-    if src["type"] == "update":
-        return {"source": key, "name": src["name"], **_parse_update(html)}
-    items = _parse_crc3d(html) if key == "crc3d" else _parse_news(html)
-    for it in items:                      # 站内相对链接 → 绝对地址（展示即可点）
-        if it.get("link"):
-            it["link"] = _abs_url(it["link"], src["url"])
-    return {"source": key, "name": src["name"], "items": items}
-
-
-def _strip_tags(raw: str) -> str:
-    """粗剥 HTML：去脚本/样式、去标签、反转义实体、压缩空白。"""
+def strip_tags(raw: str) -> str:
     s = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", raw or "")
     s = re.sub(r"(?s)<[^>]+>", " ", s)
     s = _html.unescape(s).replace("\xa0", " ")
@@ -185,7 +327,6 @@ def _strip_tags(raw: str) -> str:
 
 
 def _abs_url(link: str, base: str = "") -> str:
-    """把站内相对链接拼成绝对地址（博客页给的是 ./diary.php?no=…）。"""
     link = (link or "").strip()
     if not link:
         return ""
@@ -193,119 +334,263 @@ def _abs_url(link: str, base: str = "") -> str:
         return link
     if link.startswith("//"):
         return "https:" + link
-    return urllib.parse.urljoin(base or "https://www.kisskiss.tv/kiss/diary.php", link)
+    return urllib.parse.urljoin(base or DIARY_URL, link)
 
 
-def _meta_description(raw: str) -> str:
-    """文章页自带的摘要（twitter:description / og:description / description），最干净。"""
-    for m in re.finditer(r"<meta\b[^>]*>", raw or "", re.I):
-        tag = m.group(0)
-        if not re.search(r'(?:name|property)=["\'](?:twitter:description|og:description|description)["\']',
-                         tag, re.I):
+def _blog_key(link: str, date: str = "", title: str = "") -> str:
+    m = re.search(r"[?&]no=(\d+)", link or "")
+    if m:
+        return f"no:{m.group(1)}"
+    if link:
+        return f"url:{link}"
+    return f"t:{date}|{title}"
+
+
+def parse_kiss_index(raw: str) -> List[Dict[str, Any]]:
+    """Parse https://www.kisskiss.tv/kiss/ (9 cards, dynamic)."""
+    if not raw:
+        return []
+    out: List[Dict[str, Any]] = []
+    for block in re.findall(r"<li[^>]*>(.*?)</li>", raw, re.S | re.I):
+        m = re.search(r"diary\.php\?no=(\d+)", block)
+        if not m:
             continue
-        c = re.search(r'content=["\'](.*?)["\']', tag, re.S | re.I)
-        if c:
-            txt = re.sub(r"\s+", " ", _html.unescape(c.group(1))).strip()
-            if len(txt) >= 40:
-                return txt
-    return ""
+        t = re.search(r"<time[^>]*>(.*?)</time>", block, re.S | re.I)
+        h = re.search(r"<h1[^>]*>(.*?)</h1>", block, re.S | re.I)
+        d = re.search(r'<div class="news_text"[^>]*>(.*?)</div>', block, re.S | re.I)
+        date_raw = strip_tags(t.group(1)) if t else ""
+        dm = re.search(r"(\d{4})[.\-/年](\d{1,2})[.\-/月](\d{1,2})", date_raw)
+        date = (f"{dm.group(1)}-{int(dm.group(2)):02d}-{int(dm.group(3)):02d}"
+                if dm else date_raw)
+        link = f"{DIARY_URL}?no={m.group(1)}"
+        title = _html.unescape(strip_tags(h.group(1))) if h else ""
+        if not title:
+            continue
+        out.append({
+            "key": f"no:{m.group(1)}",
+            "date": date,
+            "title": title,
+            "link": link,
+            "teaser": _html.unescape(strip_tags(d.group(1))) if d else "",
+        })
+    return out
 
 
-def _extract_article_text(raw: str, limit: int = BODY_EXCERPT_CHARS) -> str:
-    """取文章正文摘要：优先站点自带 meta 摘要 → blog_data 正文容器 → 整页剥标签兜底。
+def parse_diary_list(raw: str, base: str = DIARY_URL) -> List[Dict[str, Any]]:
+    if not raw:
+        return []
+    out: List[Dict[str, Any]] = []
+    for block in re.findall(r'<table class="blog_frame_top">(.*?)</table>', raw, re.S | re.I):
+        th = re.search(r"<th[^>]*>(.*?)</th>", block, re.S | re.I)
+        a = re.search(r'<a[^>]*href="([^"]*)"[^>]*>(.*?)</a>', block, re.S | re.I)
+        if not a:
+            continue
+        date_raw = strip_tags(th.group(1)) if th else ""
+        dm = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日", date_raw)
+        date = (f"{dm.group(1)}-{int(dm.group(2)):02d}-{int(dm.group(3)):02d}"
+                if dm else date_raw)
+        title = _html.unescape(strip_tags(a.group(2)))
+        link = _abs_url(_html.unescape(a.group(1)), base)
+        if not title or not link:
+            continue
+        out.append({
+            "key": _blog_key(link, date, title),
+            "date": date,
+            "title": title,
+            "link": link,
+            "teaser": "",
+        })
+    return out
 
-    （直接剥整页会带上一大串导航菜单，所以按优先级来；实在取不到才退回最后一档。）
+
+def parse_article(raw: str, limit: int = DEFAULT_DETAIL_CHARS) -> Dict[str, str]:
+    out = {"title": "", "date": "", "body": ""}
+    if not raw:
+        return out
+    m = re.search(r'<meta[^>]+name=["\']twitter:title["\'][^>]+content=["\'](.*?)["\']', raw, re.S | re.I)
+    if m:
+        title = _html.unescape(m.group(1)).strip()
+        out["title"] = re.sub(r"^KISSスタッフブログ\s*-\s*", "", title).strip()
+    md = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日\s*[（(](\d{1,2}):(\d{2})[)）]", raw)
+    if md:
+        out["date"] = (f"{md.group(1)}-{int(md.group(2)):02d}-{int(md.group(3)):02d} "
+                       f"{int(md.group(4)):02d}:{md.group(5)}")
+    tag = raw.find('class="blog_frame_middle"')
+    start = raw.find(">", tag) + 1 if tag != -1 else -1
+    end = raw.find('class="blog_data"', start if start != -1 else 0)
+    if start > 0 and end > start:
+        body = strip_tags(raw[start:end])
+        if body:
+            out["body"] = body if len(body) <= limit else body[:limit].rstrip() + "…"
+    if not out["body"]:
+        m = re.search(r'<meta[^>]+name=["\']twitter:description["\'][^>]+content=["\'](.*?)["\']',
+                      raw, re.S | re.I)
+        if m:
+            body = _html.unescape(m.group(1)).strip()
+            out["body"] = body if len(body) <= limit else body[:limit].rstrip() + "…"
+    return out
+
+
+def parse_version_page(raw: str) -> Dict[str, Any]:
+    """Version + date, anchored to the first Ver. block.
+
+    Returns versions (list; COM3D2&2.5 has two) and date.
     """
     if not raw:
-        return ""
-    text = _meta_description(raw)
-    if not text:
-        m = re.search(r'<div class="blog_data"[^>]*>(.*?)</div>\s*</div>', raw, re.S | re.I)
-        if not m:
-            m = re.search(r'<div class="blog_data"[^>]*>(.*)', raw, re.S | re.I)
-        text = _strip_tags(m.group(1) if m else raw)
-    if len(text) <= limit:
-        return text
-    return text[:limit].rstrip() + "…"
+        return {}
+    mv = re.search(r"Ver\.?\s*(\d+(?:\.\d+){1,3})", raw, re.I)
+    if not mv:
+        return {}
+    md = re.search(r"(\d{4})[/年.](\d{1,2})[/月.](\d{1,2})", raw[mv.start():mv.start() + 2500])
+    date = ""
+    date_pos = None
+    if md:
+        date = f"{md.group(1)}-{int(md.group(2)):02d}-{int(md.group(3)):02d}"
+        date_pos = mv.start() + md.start()
+    versions: List[str] = []
+    for m in re.finditer(r"<!--QW_TITLE-->(.*?)<!--/QW_TITLE-->", raw, re.S | re.I):
+        if m.start() < mv.start() - 1000:
+            continue
+        if date_pos is not None and m.start() > date_pos:
+            break
+        for v in re.findall(r"Ver\.?\s*(\d+(?:\.\d+){1,3})", m.group(1), re.I):
+            if v not in versions:
+                versions.append(v)
+    if not versions:
+        versions = [mv.group(1)]
+    return {"versions": versions, "version": " / ".join(versions), "date": date}
 
 
-def _fetch_item_text(link: str, base: str = "", limit: int = BODY_EXCERPT_CHARS) -> str:
-    """抓一篇文章正文并截断成摘要（同步，调用方走线程池；失败返回空串）。"""
-    url = _abs_url(link, base)
-    if not url:
-        return ""
-    html = _fetch(url, 8)
-    if not html:
-        return ""
-    return _extract_article_text(html, limit)
+# ============================================================================
+# HTTP
+# ============================================================================
+
+def _urllib_get(url: str, max_bytes: int = 0) -> Optional[str]:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read(max_bytes) if max_bytes else resp.read()
+            charset = resp.headers.get_content_charset()
+        return _decode(raw, charset)
+    except Exception:
+        return None
 
 
-def _fingerprint(data: dict) -> str:
-    """计算数据指纹用于增量比对（版本源按版本+日期，新闻源按前若干条）。"""
-    if "version" in data:
-        return f"{data.get('version')}|{data.get('date') or ''}"
-    items = data.get("items", [])
-    return "|".join(f"{i.get('date', '')}{i.get('title', '')}" for i in items[:5])
+class _Http:
+    def __init__(self) -> None:
+        self._client = None
+        self._lock = asyncio.Lock()
+
+    async def _get_client(self):
+        if httpx is None:
+            return None
+        async with self._lock:
+            if self._client is None:
+                self._client = httpx.AsyncClient(
+                    headers={"User-Agent": USER_AGENT, "Accept-Language": "ja,en;q=0.8,zh;q=0.6"},
+                    follow_redirects=True,
+                    limits=httpx.Limits(max_connections=6, max_keepalive_connections=4),
+                    timeout=httpx.Timeout(connect=8.0, read=25.0, write=10.0, pool=5.0),
+                )
+            return self._client
+
+    async def get_text(self, url: str, *, max_bytes: int = 0) -> Optional[str]:
+        client = await self._get_client()
+        if client is None:
+            return await asyncio.to_thread(_urllib_get, url, max_bytes)
+        last_exc = None
+        for attempt in range(2):
+            try:
+                async with client.stream("GET", url) as resp:
+                    if resp.status_code >= 500 and attempt == 0:
+                        raise RuntimeError(f"http {resp.status_code}")
+                    if resp.status_code >= 400:
+                        return None
+                    chunks: List[bytes] = []
+                    total = 0
+                    async for chunk in resp.aiter_bytes():
+                        chunks.append(chunk)
+                        total += len(chunk)
+                        if max_bytes and total >= max_bytes:
+                            break
+                    return _decode(b"".join(chunks), _charset(resp.headers.get("content-type", "")))
+            except Exception as exc:  # network / 5xx / timeout
+                last_exc = exc
+                if attempt == 0:
+                    await asyncio.sleep(0.4 + random.random() * 0.4)
+                    continue
+        logger.debug(f"[kiss-info] GET failed {url}: {last_exc}")
+        return None
+
+    async def aclose(self) -> None:
+        async with self._lock:
+            if self._client is not None:
+                try:
+                    await self._client.aclose()
+                except Exception:
+                    pass
+                self._client = None
 
 
-def _format(data: dict, depth: str = "brief") -> str:
-    """把结构化结果格式化成可读文本。
+# ============================================================================
+# 状态
+# ============================================================================
 
-    brief：版本号 / 标题 + 原文链接（链接用于查证与引用，两种深度都给）；
-    full ：条目更多（12 条）+ 每源最新几篇的正文摘要。
-    """
-    full = depth == "full"
-    if "error" in data:
-        return f"[{data.get('name')}] {data['error']}"
-    if "version" in data:
-        if not data.get("version"):
-            return f"[{data.get('name')}] 暂无版本信息"
-        line = f"[{data.get('name')}] 最新版本 {data['version']}"
-        if data.get("date"):
-            line += f"（{data['date']}更新）"
-        return line
-    if "items" in data:
-        items = data.get("items") or []
-        if not items:
-            return f"[{data.get('name')}] 暂无动态"
-        limit = MAX_ITEMS_FULL if full else MAX_ITEMS_BRIEF
-        lines = [f"[{data.get('name')}] 最新动态（{len(items)} 条）："]
-        for it in items[:limit]:
-            date = it.get("date") or ""
-            title = it.get("title") or ""
-            line = f"- {date} {title}".rstrip()
-            if it.get("link"):
-                # 链接在 brief/full 都给：bot 可以据此查证、引用或让用户直接点开
-                line += f" → {it['link']}"
-            if full and it.get("excerpt"):
-                line += f"\n  {it['excerpt']}"
-            lines.append(line)
-        if len(items) > limit:
-            lines.append(f"…还有 {len(items) - limit} 条，想看更多可以直接翻官网")
-        return "\n".join(lines)
-    return f"[{data.get('name')}] 无数据"
+def _default_state() -> Dict[str, Any]:
+    return {
+        "v": STATE_VERSION,
+        "config_v": 0,
+        "seq": 0,
+        "known": {},
+        "sources": {},
+        "recent": [],
+        "targets": {},
+        "delivery": {"last_digest_date": "", "last_digest_at": 0,
+                     "last_push_at": 0, "last_push_seq": 0},
+    }
 
+
+def _safe_int(value, default: int, lo: int, hi: int) -> int:
+    try:
+        n = int(value)
+    except Exception:
+        return default
+    return max(lo, min(hi, n))
+
+
+# ============================================================================
+# 插件
+# ============================================================================
 
 class KissInfoPlugin(BasePlugin):
     def __init__(self, ctx, cfg: dict):
         super().__init__(ctx, cfg)
-        sec = cfg.get("section_main", {})
-        self.enabled = bool(sec.get("enabled", True))
-        self.enable_llm_tool = bool(sec.get("enable_llm_tool", True))
-        self.enable_command = bool(sec.get("enable_command", False))
-        self.content_depth = str(sec.get("content_depth", "brief"))
-        self.auto_check = bool(sec.get("auto_check", False))
-        self.check_interval = int(sec.get("check_interval", 86400))
-        self.push_targets = self._as_list(sec.get("push_targets", []))
-        mode = str(sec.get("push_mode", "bot") or "bot").strip().lower()
-        self.push_mode = mode if mode in ("bot", "raw") else "bot"   # bot=让 AI 用自己的口吻说；raw=机械投递原文
-        self.push_also_raw = bool(sec.get("push_also_raw", False))   # 允许两种方式同时发（先落原文，再让 bot 播报）
-        srcs = cfg.get("section_sources", {})
-        self.source_keys = [k for k in SOURCES if bool(srcs.get(f"src_{k}", True))]
-        self.commands = self._as_list(sec.get("commands", DEFAULT_COMMANDS)) or list(DEFAULT_COMMANDS)
+        self._http = _Http()
+        self._wake = asyncio.Event()
+        self._task: Optional[asyncio.Task] = None
+        self._stopped = False
+        self._inflight: Dict[str, asyncio.Task] = {}
+        self._sem: Optional[asyncio.Semaphore] = None
+        self._state: Dict[str, Any] = _default_state()
+        self._dirty = False
+        self._save_lock: Optional[asyncio.Lock] = None
+        self._last_round = 0.0
+        self._next_round_at = 0.0
+        self._next_digest_at = 0.0
+        self._pending_since = 0.0
+        self._retry_at = 0.0
+        self._detail_cache: Dict[str, Tuple[float, str]] = {}
+        self._month_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+        self._schedule: List[Any] = []
+        self._schedule_errors: List[str] = []
+        self._digest_spec: Optional[CronSpec] = None
+        self._digest_errors: List[str] = []
+        self._dlc_keys: Set[str] = set()
         self.cache_path: Optional[Path] = None
-        self._auto_task: Optional[asyncio.Task] = None
-        self._lock = asyncio.Lock()          # 串行化抓取，避免工具与自动检查同时开抓
+        self.legacy_cache_path: Optional[Path] = None
+        self._parse_config()
+
+    # ---------------- 配置 ----------------
 
     @staticmethod
     def _as_list(value) -> List[str]:
@@ -313,38 +598,134 @@ class KissInfoPlugin(BasePlugin):
             return [str(v).strip() for v in value if str(v).strip()]
         return [v.strip() for v in str(value or "").splitlines() if v.strip()]
 
-    # ==================== 生命周期 ====================
+    def _parse_config(self) -> None:
+        sec = self.plugin_cfg.get("section_main", {}) or {}
+        sch = self.plugin_cfg.get("section_schedule", {}) or {}
+        srcs = self.plugin_cfg.get("section_sources", {}) or {}
 
-    async def initialize(self):
-        self.cache_path = self.ctx.get_plugin_data_dir() / "kiss_info_cache.json"
-        await asyncio.to_thread(self.cache_path.parent.mkdir, parents=True, exist_ok=True)
-        logger.info(
-            f"[kiss-info] KISS 官方情报插件加载完成 v1.0.1 "
-            f"(llm_tool={self.enable_llm_tool} cmd={self.enable_command} "
-            f"auto_check={self.auto_check} push_mode={self.push_mode}"
-            f"{'+raw' if self.push_also_raw else ''} depth={self.content_depth} "
-            f"sources={self.source_keys} push={self.push_targets})"
+        self.enabled = bool(sec.get("enabled", True))
+        self.enable_llm_tool = bool(sec.get("enable_llm_tool", True))
+        self.enable_command = bool(sec.get("enable_command", False))
+        self.content_depth = str(sec.get("content_depth", "brief") or "brief")
+        if self.content_depth not in ("brief", "full"):
+            self.content_depth = "brief"
+        mode = str(sec.get("push_mode", "bot") or "bot").strip().lower()
+        self.push_mode = mode if mode in ("bot", "raw") else "bot"
+        self.push_also_raw = bool(sec.get("push_also_raw", False))
+        self.push_targets = self._as_list(sec.get("push_targets", []))
+        self.max_items_per_push = _safe_int(sec.get("max_items_per_push", 8), 8, 1, 50)
+        self.push_debounce = _safe_int(sec.get("push_debounce_sec", 60), 60, 0, 3600)
+        self.push_on_first_run = bool(sec.get("push_on_first_run", False))
+        self.owner_ids = set(self._as_list(sec.get("owner_ids", [])))
+        self.detail_max_chars = _safe_int(sec.get("detail_max_chars", DEFAULT_DETAIL_CHARS),
+                                          DEFAULT_DETAIL_CHARS, 200, 5000)
+
+        self.auto_check = bool(sch.get("auto_check", False))
+        self.check_schedule_raw = self._as_list(sch.get("check_schedule", []))
+        self.check_interval = _safe_int(sch.get("check_interval", DEFAULT_CHECK_INTERVAL),
+                                        DEFAULT_CHECK_INTERVAL, 60, 30 * 86400)
+        self.min_check_gap = _safe_int(sch.get("min_check_gap", 60), 60, 30, 3600)
+        self.source_poll_raw = self._as_list(sch.get("source_poll", DEFAULT_SOURCE_POLL))
+        self.version_page_max_kb = _safe_int(sch.get("version_page_max_kb", 32), 32, 0, 2048)
+        self.tool_cache_ttl = _safe_int(sch.get("tool_cache_ttl", 300), 300, 30, 86400)
+        self.daily_push = bool(sch.get("daily_push", False))
+        self.daily_push_time = str(sch.get("daily_push_time", "09:00") or "09:00").strip()
+        self.daily_push_always = bool(sch.get("daily_push_always", False))
+        self.digest_coalesce = _safe_int(sch.get("digest_coalesce_sec", 300), 300, 0, 86400)
+
+        self.source_keys = [k for k in SOURCES if bool(srcs.get(f"src_{k}", True))]
+        self.commands = self._as_list(sec.get("commands", ["/kiss"])) or ["/kiss"]
+
+        # 调度
+        self._schedule, self._schedule_errors = parse_schedule(
+            self.check_schedule_raw, minimum=self.min_check_gap)
+        if not self._schedule:
+            self._schedule = [IntervalLine(max(self.check_interval, self.min_check_gap), "check_interval")]
+        self._min_interval = min(
+            [s.seconds for s in self._schedule if isinstance(s, IntervalLine)] or [self.check_interval]
         )
-        self._sync_auto_task()
 
-    async def terminate(self):
-        """取消后台任务（可重入：热重载会再次调用）。"""
-        await self._stop_auto_task()
+        # 按源节流
+        self._source_gap: Dict[str, int] = {k: 0 for k in SOURCES}
+        for line in self.source_poll_raw:
+            key, sep, value = line.partition("=")
+            key = key.strip()
+            if not sep or not key:
+                self._schedule_errors.append(f"source_poll 需要 key=间隔：{line!r}")
+                continue
+            if key not in SOURCES:
+                self._schedule_errors.append(f"source_poll 未知源：{key}")
+                continue
+            raw_value = value.strip().lower()
+            if raw_value in ("0", "0s", "0m", "0h", "0d", "0w"):
+                self._source_gap[key] = 0
+                continue
+            try:
+                gap = parse_interval(raw_value, minimum=self.min_check_gap)
+            except ScheduleError as exc:
+                self._schedule_errors.append(f"source_poll {key}: {exc}")
+                continue
+            self._source_gap[key] = gap
 
-    # ==================== 自动检查任务 ====================
+        # 日报时间
+        self._digest_spec = None
+        self._digest_errors = []
+        try:
+            self._digest_spec = CronSpec.parse(self.daily_push_time)
+        except ScheduleError as exc:
+            self._digest_errors.append(f"daily_push_time: {exc}")
+            self._digest_spec = None
 
-    def _sync_auto_task(self):
-        """按当前配置（启用 + 自动检查 + 有推送目标）启停后台任务。"""
-        should_run = bool(self.auto_check and self.push_targets)
-        running = self._auto_task is not None and not self._auto_task.done()
-        if should_run and not running:
-            self._auto_task = asyncio.ensure_future(self._auto_check_loop())
-        elif not should_run and running:
-            self._auto_task.cancel()
-            self._auto_task = None
+    def _tz(self):
+        try:
+            return self.ctx.get_timezone()
+        except Exception:
+            return None
 
-    async def _stop_auto_task(self):
-        task, self._auto_task = self._auto_task, None
+    def _dt(self, ts: Optional[float] = None) -> datetime:
+        tz = self._tz()
+        return datetime.fromtimestamp(ts if ts is not None else time.time(), tz) if tz \
+            else datetime.fromtimestamp(ts if ts is not None else time.time())
+
+    def _today(self, ts: Optional[float] = None) -> str:
+        return self._dt(ts).strftime("%Y-%m-%d")
+
+    def _stamp(self, ts: Optional[float] = None) -> str:
+        return self._dt(ts).strftime("%m-%d %H:%M")
+
+    # ---------------- 生命周期 ----------------
+
+    async def initialize(self) -> None:
+        base = self.ctx.get_plugin_data_dir()
+        if base is None:
+            base = get_config_path().parent / "plugin_data" / PLUGIN_ID
+        base = Path(base)
+        await asyncio.to_thread(base.mkdir, parents=True, exist_ok=True)
+        self.cache_path = base / "kiss_info_state.json"
+        self.legacy_cache_path = base / "kiss_info_cache.json"
+        self._state = await asyncio.to_thread(self._load_state)
+        self._sem = asyncio.Semaphore(4)
+        self._apply_config_migration()
+        self._sync_targets()
+        self._recompute_timers(initial=True)
+        self._refresh_dlc_keys()
+        logger.info(
+            "[kiss-info] v2.0.0 loaded | llm_tool=%s cmd=%s auto=%s schedule=%s "
+            "daily=%s@%s(always=%s) push=%s depth=%s sources=%s targets=%s",
+            self.enable_llm_tool, self.enable_command, self.auto_check,
+            self._schedule_preview(), self.daily_push, self.daily_push_time,
+            self.daily_push_always, self.push_mode, self.content_depth,
+            self.source_keys, self.push_targets,
+        )
+        if self._schedule_errors or self._digest_errors:
+            for err in (self._schedule_errors + self._digest_errors)[:10]:
+                logger.warning(f"[kiss-info] 配置问题: {err}")
+        self._sync_task()
+
+    async def terminate(self) -> None:
+        self._stopped = True
+        self._wake.set()
+        task, self._task = self._task, None
         if task and not task.done():
             task.cancel()
             try:
@@ -353,70 +734,656 @@ class KissInfoPlugin(BasePlugin):
                 pass
             except Exception:
                 pass
+        await self._http.aclose()
+        if self._dirty:
+            await self._save_state()
 
-    async def _auto_check_loop(self):
-        """后台自动检查，有更新时推送到配置目标。"""
-        while True:
+    def _schedule_preview(self) -> str:
+        parts = []
+        for spec in self._schedule:
+            if isinstance(spec, IntervalLine):
+                parts.append(f"{spec.seconds}s")
+            else:
+                parts.append(spec.source)
+        return " | ".join(parts) or "-"
+
+    # ---------------- 状态持久化 ----------------
+
+    def _load_state(self) -> Dict[str, Any]:
+        if self.cache_path and self.cache_path.exists():
             try:
-                if self.enabled:
-                    changes, errors = await self._check_all(force=False)
-                    if changes:
-                        msgs = [_format(d, self.content_depth) for d in changes]
-                        await self._push("\n".join(msgs))
-                    if errors:
-                        logger.warning(
-                            "[kiss-info] 本轮 %d 个源抓取失败：%s",
-                            len(errors), "、".join(e.get("name") or e.get("source", "?") for e in errors),
-                        )
+                data = json.loads(self.cache_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("v") == STATE_VERSION:
+                    return self._normalize_state(data)
+            except Exception:
+                logger.warning("[kiss-info] 状态文件损坏，尝试旧缓存/重建")
+        state = _default_state()
+        legacy = self.legacy_cache_path
+        if legacy and legacy.exists():
+            try:
+                old = json.loads(legacy.read_text(encoding="utf-8"))
+            except Exception:
+                old = {}
+            now = int(time.time())
+            if isinstance(old, dict):
+                for key, entry in old.items():
+                    if key.startswith("_") or key not in SOURCES or not isinstance(entry, dict):
+                        continue
+                    data = entry.get("data")
+                    if not isinstance(data, dict):
+                        continue
+                    src = state["sources"].setdefault(key, {})
+                    src["initialized"] = True
+                    src["last_ok"] = int(entry.get("at") or now)
+                    src["fails"] = 0
+                    src["next_due"] = 0
+                    src["items"] = []
+                    if "items" in data:
+                        items = self._normalize_blog_items(data.get("items") or [], key)
+                        src["items"] = items[:30]
+                        for item in items:
+                            state["known"][item["key"]] = now
+                    elif "version" in data:
+                        versions = [data.get("version")] if data.get("version") else []
+                        src["seen_versions"] = versions
+                        src["seen_date"] = data.get("date") or ""
+                        src["latest_versions"] = list(versions)
+                        src["latest_date"] = data.get("date") or ""
+                        src["delivered_versions"] = list(versions)
+                        src["delivered_date"] = data.get("date") or ""
+                state["delivery"]["last_digest_at"] = now
+                logger.info("[kiss-info] 已从 v1 缓存迁移为 v3 状态（不重推历史）")
+        state["config_v"] = 1
+        return state
+
+    @staticmethod
+    def _normalize_blog_items(items: Iterable[dict], source: str) -> List[Dict[str, Any]]:
+        out = []
+        for raw in items or []:
+            if not isinstance(raw, dict):
+                continue
+            title = str(raw.get("title") or "").strip()
+            link = _abs_url(str(raw.get("link") or ""), DIARY_URL)
+            date = str(raw.get("date") or "").strip()
+            if not title:
+                continue
+            out.append({
+                "key": raw.get("key") or _blog_key(link, date, title),
+                "date": date,
+                "title": title,
+                "link": link,
+                "teaser": str(raw.get("teaser") or ""),
+                "source": source,
+            })
+        return out
+
+    def _normalize_state(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        state = _default_state()
+        state.update({k: data.get(k, state[k]) for k in state})
+        if not isinstance(state.get("known"), dict):
+            state["known"] = {}
+        if not isinstance(state.get("recent"), list):
+            state["recent"] = []
+        if not isinstance(state.get("targets"), dict):
+            state["targets"] = {}
+        if not isinstance(state.get("sources"), dict):
+            state["sources"] = {}
+        if not isinstance(state.get("delivery"), dict):
+            state["delivery"] = _default_state()["delivery"]
+        state["seq"] = int(state.get("seq") or 0)
+        state["v"] = STATE_VERSION
+        return state
+
+    async def _save_state(self) -> None:
+        if not self.cache_path:
+            return
+        if self._save_lock is None:
+            self._save_lock = asyncio.Lock()
+        async with self._save_lock:
+            self._prune_state()
+            data = json.dumps(self._state, ensure_ascii=False, indent=2)
+            path = self.cache_path
+
+            def write():
+                tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+                tmp.write_text(data, encoding="utf-8")
+                os.replace(tmp, path)
+
+            try:
+                await asyncio.to_thread(write)
+                self._dirty = False
+            except Exception as exc:
+                logger.warning(f"[kiss-info] 状态写入失败: {exc}")
+
+    def _prune_state(self) -> None:
+        state = self._state
+        known = state.get("known") or {}
+        if len(known) > KNOWN_MAX:
+            keep = sorted(known.items(), key=lambda kv: kv[1], reverse=True)[:KNOWN_MAX]
+            state["known"] = dict(keep)
+        targets = state.get("targets") or {}
+        min_seq = min([int(t.get("last_seq") or 0) for t in targets.values()] or [0])
+        now = int(time.time())
+        recent = []
+        for item in state.get("recent") or []:
+            if int(item.get("seq") or 0) > min_seq or int(item.get("first_seen") or 0) > now - 7 * 86400:
+                recent.append(item)
+        state["recent"] = recent[-RECENT_MAX:]
+        for src in state.get("sources", {}).values():
+            if isinstance(src, dict):
+                src["items"] = (src.get("items") or [])[:30]
+
+    def _apply_config_migration(self) -> None:
+        """One-time: preserve an explicit v1 check_interval, then honour check_schedule."""
+        if int(self._state.get("config_v") or 0) >= 2:
+            return
+        if self.check_interval != DEFAULT_CHECK_INTERVAL and \
+                [x.strip() for x in self.check_schedule_raw] == DEFAULT_SCHEDULE:
+            self._schedule = [IntervalLine(max(self.check_interval, self.min_check_gap), "check_interval")]
+            self._min_interval = self._schedule[0].seconds
+            logger.info(f"[kiss-info] 迁移旧配置 check_interval={self.check_interval}s")
+        self._state["config_v"] = 2
+        self._dirty = True
+
+    def _sync_targets(self) -> None:
+        targets = self._state.setdefault("targets", {})
+        for target in self.push_targets:
+            if target not in targets:
+                targets[target] = {"last_seq": int(self._state.get("seq") or 0),
+                                   "last_digest_date": "", "last_ok": 0}
+        # drop targets no longer configured? keep them harmless; prune only unknown keys
+        for target in list(targets):
+            if target not in self.push_targets and not targets[target].get("last_seq"):
+                targets.pop(target, None)
+
+    # ---------------- 调度器 ----------------
+
+    def _sync_task(self) -> None:
+        should_run = bool(self.enabled and self.push_targets and (self.auto_check or self.daily_push))
+        running = self._task is not None and not self._task.done()
+        if should_run and not running:
+            self._stopped = False
+            self._task = asyncio.ensure_future(self._scheduler())
+        elif not should_run and running:
+            self._stopped = True
+            self._wake.set()
+            self._task.cancel()
+            self._task = None
+
+    def _next_global_fire(self, now: float) -> float:
+        cron_times = []
+        intervals = []
+        for spec in self._schedule:
+            if isinstance(spec, CronSpec):
+                try:
+                    cron_times.append(spec.next_after(now, self._tz()))
+                except ScheduleError:
+                    continue
+            else:
+                intervals.append(spec.seconds)
+        candidates = []
+        if cron_times:
+            candidates.append(min(cron_times))
+        if intervals:
+            candidates.append(now + min(intervals))
+        return min(candidates) if candidates else now + max(self.check_interval, self.min_check_gap)
+
+    def _next_digest_fire(self, now: float) -> float:
+        if not self.daily_push or self._digest_spec is None:
+            return float("inf")
+        try:
+            return self._digest_spec.next_after(now, self._tz())
+        except ScheduleError:
+            return float("inf")
+
+    def _init_digest_timer(self, now: float) -> float:
+        if not self.daily_push or self._digest_spec is None:
+            return float("inf")
+        tz = self._tz()
+        prev = prev_fire(self._digest_spec, now, tz)
+        today = self._today(now)
+        if prev is not None and self._today(prev) == today and \
+                self._state["delivery"].get("last_digest_date") != today:
+            return now
+        return self._next_digest_fire(now)
+
+    def _recompute_timers(self, initial: bool = False) -> None:
+        now = time.time()
+        if initial or self._next_round_at <= 0:
+            self._next_round_at = 0.0 if self.auto_check else float("inf")
+        else:
+            self._next_round_at = self._next_global_fire(now) if self.auto_check else float("inf")
+        self._next_digest_at = self._init_digest_timer(now) if self.daily_push else float("inf")
+        self._sync_targets()
+
+    def _next_wake(self, now: float) -> float:
+        candidates = [now + 3600.0]
+        if self.auto_check:
+            candidates.append(self._next_round_at)
+        if self.daily_push:
+            candidates.append(self._next_digest_at)
+        if self._pending_since and self._has_pending():
+            candidates.append(self._pending_since + self.push_debounce)
+        if self._retry_at:
+            candidates.append(self._retry_at)
+        return max(now + 0.05, min(candidates))
+
+    async def _scheduler(self) -> None:
+        while not self._stopped:
+            now = time.time()
+            wake = self._next_wake(now)
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=max(0.05, wake - now))
+                self._wake.clear()
+            except asyncio.TimeoutError:
+                pass
+            except asyncio.CancelledError:
+                return
+            if self._stopped:
+                return
+            try:
+                await self._tick(time.time())
             except asyncio.CancelledError:
                 return
             except Exception:
-                logger.exception("[kiss-info] 自动检查异常")
-            try:
-                await asyncio.sleep(max(int(self.check_interval), 60))
-            except asyncio.CancelledError:
-                return
+                logger.exception("[kiss-info] scheduler tick failed")
+                self._retry_at = time.time() + 30
 
-    async def _push(self, text: str):
-        """按配置推送：
+    async def _tick(self, now: float) -> None:
+        if self.auto_check and now >= self._next_round_at:
+            await self._run_round(now)
+            self._next_round_at = self._next_global_fire(now)
+        if self.daily_push and now >= self._next_digest_at:
+            done = await self._run_digest(now)
+            self._next_digest_at = self._next_digest_fire(now + 1) if done else now + 60
+        flushed = False
+        if self._pending_since and self._has_pending() and \
+                now >= self._pending_since + self.push_debounce:
+            await self._flush_pending(now)
+            flushed = True
+        if self._retry_at and now >= self._retry_at:
+            self._retry_at = 0.0
+            if not flushed:
+                await self._flush_pending(now)
+        if self._dirty:
+            await self._save_state()
 
-        · `push_mode=bot`：构造系统消息注入管线，让 AI **用自己的口吻**播报；
-        · `push_mode=raw`：不经过 AI，直接投递整理好的原文；
-        · `push_also_raw=true`：两者**同时启用** —— 先落一份原文，再让 bot 播报
-          （原文与 bot 的播报各一份，互不替代；`push_mode=raw` 时该开关无效果，只发一次）。
+    # ---------------- 抓取 ----------------
+
+    async def _source_snapshot(self, key: str) -> Dict[str, Any]:
+        task = self._inflight.get(key)
+        if task is not None and not task.done():
+            return await asyncio.shield(task)
+        task = asyncio.ensure_future(self._fetch_source(key))
+        self._inflight[key] = task
+        task.add_done_callback(
+            lambda t: self._inflight.pop(key, None) if self._inflight.get(key) is t else None
+        )
+        return await asyncio.shield(task)
+
+    async def _get(self, url: str, *, max_bytes: int = 0) -> Optional[str]:
+        if self._sem is None:
+            return await self._http.get_text(url, max_bytes=max_bytes)
+        async with self._sem:
+            return await self._http.get_text(url, max_bytes=max_bytes)
+
+    async def _fetch_dlc_items(self) -> Optional[List[Dict[str, Any]]]:
+        """DLC 分类页翻页：正常 1 页；一批全是新帖就继续翻，直到撞上已知条目或 10 页。
+
+        这样同一轮新增 4 / 7 / 10 条 DLC 帖都能全部归类，不会只取第一页 3 条。
+        冷启动（known 为空）取 2 页建基线，不刷更多历史。
         """
-        for target in list(self.push_targets):
-            raw_sent = False
-            try:
-                if self.push_mode == "raw" or self.push_also_raw:
-                    await self.ctx.send_message_chain(target, MessageChain([Text(text)]))
-                    raw_sent = True
-                if self.push_mode == "bot":
-                    ok = await self._push_as_event(target, text)
-                    if not ok and not raw_sent:
-                        # 事件注入不可用（适配器缺失等）⇒ 退回机械投递，情报不能丢
-                        logger.warning(f"[kiss-info] {target} 无法让 bot 播报，改为直接投递原文")
-                        await self.ctx.send_message_chain(target, MessageChain([Text(text)]))
-            except Exception as e:
-                logger.warning(f"[kiss-info] 推送到 {target} 失败: {e}")
+        items: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+        total_bytes = 0
+        cold = not self._state.get("known")
+        # 冷启动取 2 页（6 条）建基线，覆盖安装瞬间的突发；正常按需翻到已知或 10 页
+        for page in range(1, 3 if cold else 11):
+            url = DLC_URL if page == 1 else f"{DLC_URL}&page={page}"
+            raw = await self._get(url)
+            if raw is None:
+                return (items, total_bytes) if items else (None, total_bytes)
+            total_bytes += len(raw)
+            page_items = await asyncio.to_thread(parse_diary_list, raw)
+            if not page_items:
+                break
+            for item in page_items:
+                if item["key"] not in seen:
+                    seen.add(item["key"])
+                    items.append(item)
+            if any(item["key"] in self._state["known"] for item in page_items):
+                break
+        return items, total_bytes
+
+    async def _fetch_source(self, key: str) -> Dict[str, Any]:
+        src = SOURCES[key]
+        try:
+            if src["kind"] == "version":
+                max_kb = self.version_page_max_kb
+                raw = await self._get(src["url"], max_bytes=max_kb * 1024 if max_kb else 0)
+                if raw is None:
+                    return {"key": key, "error": "抓取失败"}
+                parsed = await asyncio.to_thread(parse_version_page, raw)
+                if (not parsed.get("versions") or not parsed.get("date")) and max_kb:
+                    raw = await self._get(src["url"])
+                    if raw is not None:
+                        parsed = await asyncio.to_thread(parse_version_page, raw)
+                if not parsed.get("versions"):
+                    return {"key": key, "error": "页面解析不到版本号"}
+                return {"key": key, "kind": "version", "versions": parsed["versions"],
+                        "version": parsed["version"], "date": parsed.get("date", ""),
+                        "bytes": len(raw or "")}
+            if key == "dlc_shop":
+                items, nbytes = await self._fetch_dlc_items()
+                if items is None:
+                    return {"key": key, "error": "抓取失败"}
+                if not items:
+                    return {"key": key, "error": "页面解析为空（可能改版）"}
+                for item in items:
+                    item["source"] = key
+                return {"key": key, "kind": "blog", "items": items, "bytes": nbytes}
+            raw = await self._get(src["url"])
+            if raw is None:
+                return {"key": key, "error": "抓取失败"}
+            if key == "news":
+                items = await asyncio.to_thread(parse_kiss_index, raw)
+            else:
+                items = await asyncio.to_thread(parse_diary_list, raw)
+            if not items:
+                return {"key": key, "error": "页面解析为空（可能改版）"}
+            for item in items:
+                item["source"] = key
+            return {"key": key, "kind": "blog", "items": items, "bytes": len(raw)}
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(f"[kiss-info] fetch {key} failed: {exc}")
+            return {"key": key, "error": str(exc) or type(exc).__name__}
+
+    def _apply_snapshot(self, snap: Dict[str, Any], now: float, *, detect: bool) -> int:
+        key = snap["key"]
+        src = self._state["sources"].setdefault(key, {})
+        src.setdefault("initialized", False)
+        src["last_ok"] = int(now)
+        src["fails"] = 0
+        new_count = 0
+        if snap.get("kind") == "version":
+            versions = list(snap.get("versions") or [])
+            date = snap.get("date") or ""
+            if versions != (src.get("latest_versions") or []) or date != (src.get("latest_date") or ""):
+                self._dirty = True
+            src["latest_versions"] = versions
+            src["latest_date"] = date
+            if not src.get("initialized"):
+                src["initialized"] = True
+                src["seen_versions"] = list(versions)
+                src["seen_date"] = date
+                src["delivered_versions"] = list(versions)
+                src["delivered_date"] = date
+                src["items"] = []
+                if self.push_on_first_run:
+                    self._state["recent"].append({
+                        "seq": self._next_seq(), "kind": "version", "source": key,
+                        "name": SOURCES[key]["name"], "old": "-", "new": " / ".join(versions),
+                        "new_versions": versions, "date": date, "link": SOURCES[key]["url"],
+                        "first_seen": int(now),
+                    })
+                    self._dirty = True
+                    return 1
+                self._dirty = True
+                return 0
+            prev_versions = list(src.get("seen_versions") or [])
+            prev_date = src.get("seen_date") or ""
+            if detect and (versions != prev_versions or date != prev_date):
+                src["seen_versions"] = list(versions)
+                src["seen_date"] = date
+                item = {
+                    "seq": self._next_seq(),
+                    "kind": "version",
+                    "source": key,
+                    "name": SOURCES[key]["name"],
+                    "old": " / ".join(prev_versions) or "?",
+                    "new": " / ".join(versions),
+                    "new_versions": versions,
+                    "date": date,
+                    "link": SOURCES[key]["url"],
+                    "first_seen": int(now),
+                }
+                self._state["recent"].append(item)
+                new_count = 1
+                self._dirty = True
+            return new_count
+
+        items = self._normalize_blog_items(snap.get("items") or [], key)
+        src["items"] = items[:30]
+        if key == "dlc_shop":
+            self._dlc_keys = {item["key"] for item in items if item.get("key")}
+        if not src.get("initialized"):
+            src["initialized"] = True
+            now_i = int(now)
+            for item in items:
+                self._state["known"].setdefault(item["key"], now_i)
+            if self.push_on_first_run:
+                for item in items:
+                    item = dict(item)
+                    item.update({"seq": self._next_seq(), "kind": "blog",
+                                 "first_seen": now_i,
+                                 "dlc": key == "dlc_shop" or item["key"] in self._dlc_keys})
+                    self._state["recent"].append(item)
+                self._dirty = True
+                return len(items)
+            self._dirty = True
+            return 0
+        if not detect:
+            self._dirty = True
+            return 0
+        dlc_keys = self._dlc_keys if key == "news" else set()
+        for item in items:
+            if item["key"] in self._state["known"]:
+                continue
+            self._state["known"][item["key"]] = int(now)
+            item = dict(item)
+            item.update({
+                "seq": self._next_seq(),
+                "kind": "blog",
+                "first_seen": int(now),
+                "dlc": key == "dlc_shop" or item["key"] in dlc_keys,
+            })
+            self._state["recent"].append(item)
+            new_count += 1
+        if new_count:
+            self._dirty = True
+        return new_count
+
+    def _next_seq(self) -> int:
+        self._state["seq"] = int(self._state.get("seq") or 0) + 1
+        return self._state["seq"]
+
+    async def _run_round(self, now: float) -> None:
+        due = []
+        for key in self.source_keys:
+            src = self._state["sources"].get(key) or {}
+            if now >= float(src.get("next_due") or 0):
+                due.append(key)
+        if not due:
+            return
+        t0 = time.time()
+        snaps = await asyncio.gather(*(self._source_snapshot(k) for k in due))
+        snaps = sorted(snaps, key=lambda s: 0 if s.get("key") == "dlc_shop" else 1)
+        # DLC 归类：news 出现新条目时，按需刷一次 DLC 分类页（只在有变化时，81KB）
+        news_snap = next((s for s in snaps if s.get("key") == "news" and not s.get("error")), None)
+        if news_snap and "dlc_shop" in self.source_keys and "dlc_shop" not in due:
+            fresh = [i for i in (news_snap.get("items") or [])
+                     if i.get("key") and i["key"] not in self._state["known"]]
+            if fresh:
+                dlc_snap = await self._source_snapshot("dlc_shop")
+                if not dlc_snap.get("error"):
+                    snaps.append(dlc_snap)
+                    snaps.sort(key=lambda s: 0 if s.get("key") == "dlc_shop" else 1)
+        new_total = 0
+        ok = err = 0
+        for snap in snaps:
+            key = snap["key"]
+            src = self._state["sources"].setdefault(key, {})
+            if snap.get("error"):
+                err += 1
+                fails = int(src.get("fails") or 0) + 1
+                src["fails"] = fails
+                gap = self._source_gap.get(key, 0) or self._min_interval
+                backoff = min(gap * (2 ** min(fails - 1, 5)), 3600)
+                src["next_due"] = int(now + max(gap, backoff))
+                logger.warning(f"[kiss-info] {key} 抓取失败({fails}): {snap['error']}")
+                continue
+            ok += 1
+            new_total += self._apply_snapshot(snap, now, detect=True)
+            gap = self._source_gap.get(key, 0)
+            src["next_due"] = int(now + gap) if gap else int(now)
+        self._refresh_dlc_keys()
+        if new_total:
+            if not self._pending_since:
+                self._pending_since = now
+            self._dirty = True
+            logger.info(
+                "[kiss-info] round ok=%d err=%d new=%d pending=%d dur=%.1fs",
+                ok, err, new_total, self._pending_count(), time.time() - t0,
+            )
+        else:
+            logger.debug("[kiss-info] round ok=%d err=%d new=0 dur=%.1fs", ok, err, time.time() - t0)
+
+    def _refresh_dlc_keys(self) -> None:
+        if "dlc_shop" not in self.source_keys:
+            self._dlc_keys = set()
+            return
+        src = self._state["sources"].get("dlc_shop") or {}
+        self._dlc_keys = {item["key"] for item in (src.get("items") or []) if item.get("key")}
+
+    async def _refresh(self, force: bool) -> None:
+        now = time.time()
+        keys = []
+        for key in self.source_keys:
+            src = self._state["sources"].get(key) or {}
+            if force or not src.get("initialized") or now - float(src.get("last_ok") or 0) > self.tool_cache_ttl:
+                keys.append(key)
+        if not keys:
+            return
+        snaps = await asyncio.gather(*(self._source_snapshot(k) for k in keys))
+        snaps = sorted(snaps, key=lambda s: 0 if s.get("key") == "dlc_shop" else 1)
+        for snap in snaps:
+            if snap.get("error"):
+                logger.debug(f"[kiss-info] tool refresh {snap['key']} failed: {snap['error']}")
+                continue
+            self._apply_snapshot(snap, now, detect=False)
+        self._refresh_dlc_keys()
+        if self._dirty:
+            await self._save_state()
+
+    # ---------------- 推送 ----------------
+
+    def _pending_count(self) -> int:
+        targets = self._state.get("targets") or {}
+        if not targets:
+            return 0
+        min_seq = min([int(t.get("last_seq") or 0) for t in targets.values()])
+        return len([i for i in self._state.get("recent") or [] if int(i.get("seq") or 0) > min_seq])
+
+    def _has_pending(self) -> bool:
+        return self._pending_count() > 0
+
+    async def _flush_pending(self, now: float) -> None:
+        targets = [t for t in self.push_targets if t]
+        if not targets:
+            self._pending_since = 0.0
+            return
+        self._sync_targets()
+        sent_any = False
+        sent_max = 0
+        failed = False
+        for target in targets:
+            meta = self._state["targets"].setdefault(
+                target, {"last_seq": int(self._state.get("seq") or 0), "last_digest_date": ""})
+            last_seq = int(meta.get("last_seq") or 0)
+            items = [i for i in self._state.get("recent") or [] if int(i.get("seq") or 0) > last_seq]
+            if not items:
+                continue
+            items.sort(key=lambda i: int(i.get("seq") or 0))
+            dropped = 0
+            if len(items) > self.max_items_per_push:
+                dropped = len(items) - self.max_items_per_push
+                items = items[-self.max_items_per_push:]
+            text = self._format_change_text(items, dropped)
+            ok = await self._deliver(target, text, kind="change")
+            if ok:
+                sent_any = True
+                max_seq = int(items[-1].get("seq") or 0)
+                meta["last_seq"] = max_seq
+                meta["last_ok"] = int(now)
+                sent_max = max(sent_max, max_seq)
+            else:
+                failed = True
+        if sent_any:
+            self._state["delivery"]["last_push_at"] = int(now)
+            self._state["delivery"]["last_push_seq"] = sent_max
+            self._dirty = True
+        if self._has_pending():
+            self._pending_since = self._pending_since or now
+            self._retry_at = now + (60 if failed else 15)
+        else:
+            self._pending_since = 0.0
+            self._retry_at = 0.0
+        if self._dirty:
+            await self._save_state()
+
+    def _format_change_text(self, items: List[Dict[str, Any]], dropped: int = 0) -> str:
+        lines = [f"【KISS 情报·新增 {self._dt().strftime('%m-%d')}】"]
+        for item in items:
+            if item.get("kind") == "version":
+                lines.append(f"· [版本] {item.get('name')} {item.get('old')} → {item.get('new')}"
+                             f"（{item.get('date') or '日期未知'}）")
+            else:
+                tag = "[DLC]" if item.get("dlc") else "[公告]"
+                line = f"· {tag} {item.get('date') or ''} {item.get('title') or ''}".rstrip()
+                if item.get("link"):
+                    line += f"\n  {item['link']}"
+                if self.content_depth == "full" and item.get("teaser"):
+                    line += f"\n  {item['teaser']}"
+                lines.append(line)
+        if dropped:
+            lines.append(f"…另有 {dropped} 条较早的更新，用 /kiss 查 看全部")
+        return "\n".join(lines)
+
+    async def _deliver(self, target: str, body: str, *, kind: str,
+                       prompt: Optional[str] = None) -> bool:
+        raw_sent = False
+        try:
+            if self.push_mode == "raw" or self.push_also_raw:
+                await self.ctx.send_message_chain(target, MessageChain([Text(body)]))
+                raw_sent = True
+            if self.push_mode == "bot":
+                if prompt is None:
+                    prompt = PUSH_PROMPT_CHANGE + body if kind == "change" else body
+                ok = await self._push_as_event(target, prompt)
+                if not ok and not raw_sent:
+                    await self.ctx.send_message_chain(target, MessageChain([Text(body)]))
+                    return True
+                return bool(ok or raw_sent)
+            return raw_sent
+        except Exception as exc:
+            logger.warning(f"[kiss-info] push {target} failed: {exc}")
+            return False
 
     async def _push_as_event(self, target: str, content: str) -> bool:
-        """构造一条「系统消息」注入消息管线，让 AI 以自己的人格口吻播报（双世代）。
-
-        与 hotnews 插件同一套做法：KiraIMMessage(is_notice/is_mentioned) + KiraMessageEvent，
-        `event.trigger(force=True)` 跳过 discard 策略，再 publish 到事件总线
-        （两代 lifecycle 都把 KiraMessageEvent 订阅到各自的消息管线）。
-        """
         parts = (target or "").split(":")
         if len(parts) != 3:
-            logger.warning(f"[kiss-info] 推送目标格式应为 adapter:gm|dm:id：{target}")
+            logger.warning(f"[kiss-info] 目标格式应为 adapter:gm|dm:id：{target}")
             return False
         ada_name, st, sid = parts
-        ada = self.ctx.adapter_mgr.get_adapter(ada_name)
+        try:
+            ada = self.ctx.adapter_mgr.get_adapter(ada_name)
+        except Exception:
+            ada = None
         if ada is None:
             return False
-        prompt = PUSH_PROMPT + content
-        chain = MessageChain([Text(prompt)])
+        chain = MessageChain([Text(content)])
         now = int(time.time())
         self_id = None
         try:
@@ -426,26 +1393,24 @@ class KissInfoPlugin(BasePlugin):
             self_id = None
         msg = KiraIMMessage(
             timestamp=now,
-            sender=User(user_id=sid if st == "dm" else "unknown", nickname="系统"),
+            sender=User(user_id=sid if st == "dm" else "unknown", nickname="system"),
             group=Group(group_id=sid) if st == "gm" else None,
-            message_id=f"kiss_sys_push_{now}",
-            self_id=self_id,
+            message_id=f"kiss_push_{int(time.time() * 1000)}",
+            self_id=self_id or "",
             is_notice=True,
             is_mentioned=True,
             chain=chain,
         )
-        msg.message_str = prompt          # 不补这两个字段，AI 侧会看到空内容
+        msg.message_str = content
         msg.message_repr = " ".join(str(getattr(e, "repr", "")) for e in chain)
         event = await self._make_event(ada, msg, now)
         event.trigger(force=True)
         await self.ctx.event_bus.publish(event)
-        logger.info(f"[kiss-info] 情报已注入消息管线，交由 bot 播报 → {target}")
         return True
 
     async def _adapter_elements(self, adapter) -> list:
-        """取适配器可输出元素清单（双世代：3.0 能力元数据 → 2.x message_types）。"""
         try:
-            from core.adapter import IMCapability       # 3.0 能力架构才有
+            from core.adapter import IMCapability
         except ImportError:
             IMCapability = None
         try:
@@ -463,7 +1428,6 @@ class KissInfoPlugin(BasePlugin):
         return list(getattr(adapter, "message_types", []) or [])
 
     async def _make_event(self, adapter, msg, ts) -> KiraMessageEvent:
-        """构造事件：3.0 字段名是 supported_elements，2.x 是 message_types（按签名实测分流）。"""
         elements = await self._adapter_elements(adapter)
         try:
             params = set(inspect.signature(KiraMessageEvent.__init__).parameters)
@@ -473,112 +1437,182 @@ class KissInfoPlugin(BasePlugin):
               else {"message_types": elements})
         return KiraMessageEvent(adapter=adapter.info, message=msg, timestamp=ts, **kw)
 
-    # ==================== 缓存 ====================
+    # ---------------- 日报 ----------------
 
-    def _load_cache(self) -> dict:
-        if self.cache_path and self.cache_path.exists():
-            try:
-                data = json.loads(self.cache_path.read_text(encoding="utf-8"))
-                return data if isinstance(data, dict) else {}
-            except Exception:
-                return {}
-        return {}
-
-    def _save_cache(self, cache: dict):
-        if self.cache_path:
-            self.cache_path.write_text(
-                json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-
-    # ==================== 抓取逻辑 ====================
-
-    async def _check_all(self, force: bool = False):
-        """增量检查所有启用数据源，返回 (有变化的结果, 抓取失败的结果)。"""
-        async with self._lock:
-            cache = await asyncio.to_thread(self._load_cache)
-            keys = list(self.source_keys)
-            fetched = await asyncio.gather(
-                *[asyncio.to_thread(_fetch_source, k, 5) for k in keys]
-            ) if keys else []
-            changes, errors = [], []
-            for key, data in zip(keys, fetched):
-                if "error" in data:
-                    errors.append(data)
+    async def _run_digest(self, now: float) -> bool:
+        delivery = self._state["delivery"]
+        today = self._today(now)
+        targets = [t for t in self.push_targets if t]
+        if not targets:
+            delivery["last_digest_date"] = today
+            delivery["last_digest_at"] = int(now)
+            self._dirty = True
+            return True
+        if delivery.get("last_digest_date") == today and \
+                all((self._state["targets"].get(t) or {}).get("last_digest_date") == today for t in targets):
+            return True
+        self._sync_targets()
+        if self.auto_check and not self.daily_push_always:
+            pass
+        else:
+            # forced refresh (always=true) or no background polling at all
+            keys = []
+            for key in self.source_keys:
+                src = self._state["sources"].get(key) or {}
+                fails = int(src.get("fails") or 0)
+                if fails >= 5 and now < float(src.get("next_due") or 0):
                     continue
-                data = dict(data)
-                data["_fp"] = _fingerprint(data)
-                if force or cache.get(key, {}).get("fp") != data["_fp"]:
-                    changes.append(data)
-                cache[key] = {"fp": data["_fp"], "at": int(time.time()), "data": data}
-            cache["_v"] = CACHE_VERSION
-            await asyncio.to_thread(self._save_cache, cache)
-            return changes, errors
+                keys.append(key)
+            if keys:
+                snaps = await asyncio.gather(*(self._source_snapshot(k) for k in keys))
+                snaps = sorted(snaps, key=lambda s: 0 if s.get("key") == "dlc_shop" else 1)
+                detect = not self.auto_check
+                for snap in snaps:
+                    if snap.get("error"):
+                        logger.warning(f"[kiss-info] digest refresh {snap['key']}: {snap['error']}")
+                        continue
+                    self._apply_snapshot(snap, now, detect=detect)
+                self._refresh_dlc_keys()
 
-    async def _check_cached(self) -> List[dict]:
-        """命中缓存直接返回（零网络、零 token）；无缓存则先抓一次。"""
-        cache = await asyncio.to_thread(self._load_cache)
-        results = []
+        since = int(delivery.get("last_digest_at") or 0)
+        recent = [i for i in self._state.get("recent") or [] if int(i.get("first_seen") or 0) >= since]
+        if not self.daily_push_always and self.digest_coalesce and delivery.get("last_push_at"):
+            if now - int(delivery["last_push_at"]) < self.digest_coalesce:
+                last_push_seq = int(delivery.get("last_push_seq") or 0)
+                recent = [i for i in recent if int(i.get("seq") or 0) > last_push_seq]
+        recent.sort(key=lambda i: int(i.get("first_seen") or 0))
+        new_keys = {i["key"] for i in recent if i.get("key")}
+        new_version_sources = {i.get("source") for i in recent if i.get("kind") == "version"}
+        count = len(recent)
+        if self.daily_push_always:
+            text = self._format_snapshot(now, new_keys, new_version_sources)
+            prompt = (PUSH_PROMPT_SNAPSHOT_NEW if count else PUSH_PROMPT_SNAPSHOT_SAME).format(count=count) + text
+            body = text
+            kind = "digest"
+        else:
+            if not recent:
+                delivery["last_digest_date"] = today
+                delivery["last_digest_at"] = int(now)
+                for target in targets:
+                    meta = self._state["targets"].setdefault(
+                        target, {"last_seq": int(self._state.get("seq") or 0), "last_digest_date": ""})
+                    meta["last_digest_date"] = today
+                self._dirty = True
+                logger.info("[kiss-info] digest: no new items, skipped")
+                return True
+            count = len(recent)
+            text = self._format_digest_items(recent)
+            prompt = PUSH_PROMPT_DIGEST.format(clock=self._dt(now).strftime("%H:%M"), count=count) + text
+            body = text
+            kind = "digest"
+
+        sent_any = False
+        failed = False
+        for target in targets:
+            meta = self._state["targets"].setdefault(target, {"last_seq": 0, "last_digest_date": ""})
+            if meta.get("last_digest_date") == today:
+                continue
+            ok = await self._deliver(target, body, kind=kind, prompt=prompt)
+            if ok:
+                meta["last_digest_date"] = today
+                meta["last_ok"] = int(now)
+                # 日报也是投递通道：推进水位，避免之后又当“新增”推一遍
+                meta["last_seq"] = max(int(meta.get("last_seq") or 0),
+                                       int(self._state.get("seq") or 0))
+                sent_any = True
+            else:
+                failed = True
+        if sent_any:
+            self._state["delivery"]["last_push_at"] = int(now)
+            self._dirty = True
+        complete = all((self._state["targets"].get(t) or {}).get("last_digest_date") == today for t in targets)
+        if complete:
+            delivery["last_digest_date"] = today
+            delivery["last_digest_at"] = int(now)
+            self._dirty = True
+        elif failed:
+            logger.warning("[kiss-info] digest partially failed, will retry")
+        if self._dirty:
+            await self._save_state()
+        return complete
+
+    def _format_digest_items(self, items: List[Dict[str, Any]]) -> str:
+        lines = [f"【KISS 日报 {self._dt().strftime('%m-%d')}】今天新增 {len(items)} 条："]
+        for item in items[:self.max_items_per_push]:
+            if item.get("kind") == "version":
+                lines.append(f"· [版本] {item.get('name')} {item.get('old')} → {item.get('new')}"
+                             f"（{item.get('date') or '日期未知'}）")
+            else:
+                tag = "[DLC]" if item.get("dlc") else "[公告]"
+                line = f"· {tag} {item.get('date') or ''} {item.get('title') or ''}".rstrip()
+                if item.get("link"):
+                    line += f"\n  {item['link']}"
+                lines.append(line)
+        if len(items) > self.max_items_per_push:
+            lines.append(f"…另有 {len(items) - self.max_items_per_push} 条")
+        return "\n".join(lines)
+
+    def _format_snapshot(self, now: float, new_keys: Set[str],
+                         new_version_sources: Optional[Set[str]] = None) -> str:
+        new_version_sources = new_version_sources or set()
+        lines = [f"【KISS 日报·当前最新 {self._dt(now).strftime('%m-%d')}】"]
         for key in self.source_keys:
-            entry = cache.get(key)
-            if isinstance(entry, dict) and isinstance(entry.get("data"), dict):
-                data = dict(entry["data"])
-                data.pop("_fp", None)
-                results.append(data)
-        if results:
-            return results
-        changes, errors = await self._check_all(force=True)
-        return changes or errors
+            if SOURCES[key]["kind"] != "version":
+                continue
+            src = self._state["sources"].get(key) or {}
+            versions = src.get("latest_versions") or []
+            if not versions:
+                continue
+            mark = " [new]" if key in new_version_sources else ""
+            lines.append(f"· {SOURCES[key]['name']} {' / '.join(versions)}"
+                         f"（{src.get('latest_date') or '日期未知'}）{mark}")
+        blog_items: List[Dict[str, Any]] = []
+        for key in ("news", "dlc_shop"):
+            if key not in self.source_keys:
+                continue
+            src = self._state["sources"].get(key) or {}
+            blog_items.extend((src.get("items") or [])[:MAX_ITEMS_BRIEF])
+        seen, uniq = set(), []
+        for item in blog_items:
+            if item["key"] in seen:
+                continue
+            seen.add(item["key"])
+            uniq.append(item)
+        uniq.sort(key=lambda i: i.get("date") or "", reverse=True)
+        if uniq:
+            lines.append("最近公告：")
+            for item in uniq[:MAX_ITEMS_BRIEF]:
+                mark = " [new]" if item["key"] in new_keys else ""
+                lines.append(f"· {item.get('date') or ''} {item.get('title') or ''}{mark}")
+        return "\n".join(lines)
 
-    async def _fetch_month(self, yyyymm: str) -> List[dict]:
-        """抓取指定月份（YYYYMM）的 KISS 博客归档，返回该月公告列表。"""
-        url = f"https://www.kisskiss.tv/kiss/diary.php?date={yyyymm}"
-        html = await asyncio.to_thread(_fetch, url, 8)
-        if not html:
-            return []
-        return _parse_news(html)
-
-    # ==================== LLM 工具 ====================
+    # ---------------- 工具 ----------------
 
     @register.tool(
         name="kiss_info_query",
         description=(
             "查询 KISS 官方情报：COM3D2/CM3D2/CRC3D/CR EditSystem 的最新版本号、更新日期、"
-            "官方公告、活动、DLC。可用参数做定向查询：month=YYYYMM 查某月博客归档、"
-            "source=数据源（cm3d2/com3d2/crc3d/cres/news/dlc_shop 或其中文名）只看某一源、"
-            "keyword=关键词按标题过滤、depth=full 时附带正文摘要与原文链接。"
-            "默认命中缓存零 token 秒回；想看最新传 force=true 强制重抓。"
-            "返回结构化文本，你负责把日文标题翻译成中文再讲给用户。"
+            "官方公告、活动、DLC。默认 brief=版本号 + 最近 5 条公告（每条带日期、标题、原文链接）；"
+            "depth=full 给 12 条 + 摘要 + 链接；detail=2775 或文章 URL 抓这一篇正文（最多 1200 字）；"
+            "month=YYYYMM 查该月归档；source=数据源（cm3d2/com3d2/crc3d/cres/news/dlc_shop 或中文名）只看一个源；"
+            "keyword=标题关键词过滤；force=true 跳过缓存重抓。返回结构化文本，日文标题由你翻译成中文。"
         ),
         params={
             "type": "object",
             "properties": {
-                "force": {
-                    "type": "boolean",
-                    "description": "是否强制重新抓取最新信息（默认 false=用缓存）",
-                    "default": False,
-                },
-                "depth": {
-                    "type": "string",
-                    "enum": ["brief", "full"],
-                    "description": "brief=只版本号/标题；full=更多条目 + 原文链接 + 正文摘要",
-                },
-                "month": {
-                    "type": "string",
-                    "description": "查历史归档，格式 YYYYMM（如 202608）。给了它就只查这个月的公告",
-                },
-                "source": {
-                    "type": "string",
-                    "description": "只看某个数据源，如 com3d2 / news / dlc_shop，也认中文名（COM3D2、KISS公告、DLC商店）",
-                },
-                "keyword": {
-                    "type": "string",
-                    "description": "按标题关键词过滤（日文原文匹配），如 アップデート、DLC、発売",
-                },
+                "force": {"type": "boolean", "description": "跳过缓存重新抓取", "default": False},
+                "depth": {"type": "string", "enum": ["brief", "full"],
+                          "description": "brief=版本/标题；full=更多条目 + 摘要 + 链接"},
+                "month": {"type": "string", "description": "查历史归档，格式 YYYYMM，如 202608"},
+                "source": {"type": "string", "description": "只看某个源，如 com3d2 / news / dlc_shop，也认中文名"},
+                "keyword": {"type": "string", "description": "按标题关键词过滤（日文原文匹配）"},
+                "detail": {"type": "string",
+                           "description": "帖子编号（2775 / no:2775）或文章 URL；给了它就抓这一篇正文"},
             },
         },
     )
     async def tool_query(self, event: KiraMessageBatchEvent, force: bool = False, depth: str = "",
-                        month: str = "", source: str = "", keyword: str = "") -> str:
+                         month: str = "", source: str = "", keyword: str = "", detail: str = "") -> str:
         if not self.enabled:
             return "KISS 官方情报插件未启用"
         if not self.enable_llm_tool:
@@ -586,40 +1620,25 @@ class KissInfoPlugin(BasePlugin):
         eff_depth = depth if depth in ("brief", "full") else self.content_depth
         kw = (keyword or "").strip().lower()
         try:
-            # —— 历史归档：只查这一个月的公告 ——
+            if (detail or "").strip():
+                return await self._tool_detail(detail.strip())
             if (month or "").strip():
-                m = month.strip()
-                if not re.fullmatch(r"\d{6}", m):
-                    return "month 格式要 YYYYMM，例如 202608"
-                items = await self._fetch_month(m)
-                if kw:
-                    items = [i for i in items if kw in (i.get("title") or "").lower()]
-                if not items:
-                    return f"{m} 没抓到公告（可能月份太早、页面结构变了，或该关键词无匹配）"
-                data = [{"name": f"KISS公告 {m}", "items": items}]
-                if eff_depth == "full":
-                    await self._attach_bodies(data)
-                return "\n".join(_format(d, eff_depth) for d in data)
-
-            data = await self._cached_or_fetch(force)
-
-            # —— 指定数据源 ——
+                return await self._tool_month(month.strip(), kw, eff_depth)
+            await self._refresh(force)
+            data = self._current_data()
             if (source or "").strip():
                 want = source.strip().lower()
                 picked = [d for d in data
-                          if want == (d.get("source") or "").lower()
-                          or want == (d.get("name") or "").lower()
-                          or want in (d.get("name") or "").lower()]
+                          if want == d["key"].lower() or want == SOURCES[d["key"]]["name"].lower()
+                          or want in SOURCES[d["key"]]["name"].lower()]
                 if not picked:
                     names = "、".join(f"{k}（{SOURCES[k]['name']}）" for k in self.source_keys)
                     return f"没有叫「{source}」的数据源，可选：{names}"
                 data = picked
-
-            # —— 关键词过滤（只对列表类源生效）——
             if kw:
                 filtered = []
                 for d in data:
-                    if "items" not in d:
+                    if d["kind"] != "blog":
                         continue
                     hit = [i for i in (d.get("items") or []) if kw in (i.get("title") or "").lower()]
                     if hit:
@@ -627,46 +1646,150 @@ class KissInfoPlugin(BasePlugin):
                 if not filtered:
                     return f"没有标题包含「{keyword}」的条目（可换关键词，或去掉 keyword 看全部）"
                 data = filtered
-
             if not data:
                 return "KISS 各源暂无数据"
-            if eff_depth == "full":
-                await self._attach_bodies(data)
-            return "\n".join(_format(d, eff_depth) for d in data)
-        except Exception as e:
-            logger.exception("[kiss-info] 工具调用失败")
-            return f"KISS 官方情报查询失败：{e}"
+            return "\n".join(self._format_source(d, eff_depth) for d in data)
+        except Exception as exc:
+            logger.exception("[kiss-info] tool failed")
+            return f"KISS 官方情报查询失败：{exc}"
 
-    async def _cached_or_fetch(self, force: bool):
-        if force:
-            changes, errors = await self._check_all(force=True)
-            return changes + errors
-        return await self._check_cached()
+    def _current_data(self) -> List[Dict[str, Any]]:
+        out = []
+        for key in self.source_keys:
+            src = self._state["sources"].get(key) or {}
+            if SOURCES[key]["kind"] == "version":
+                versions = src.get("latest_versions") or []
+                if not versions:
+                    continue
+                out.append({"key": key, "kind": "version", "versions": versions,
+                            "version": " / ".join(versions), "date": src.get("latest_date") or ""})
+            else:
+                items = src.get("items") or []
+                if not items:
+                    continue
+                out.append({"key": key, "kind": "blog", "items": items})
+        return out
 
-    async def _attach_bodies(self, data: list):
-        """full 深度：给每个列表源的最新几篇抓正文摘要（并发 + 限流，控 token）。"""
-        targets = []
-        for d in data:
-            for it in (d.get("items") or [])[:BODY_ITEMS_FULL]:
-                if it.get("link") and not it.get("excerpt"):
-                    targets.append(it)
+    def _format_source(self, data: Dict[str, Any], depth: str) -> str:
+        key = data["key"]
+        name = SOURCES[key]["name"]
+        if data["kind"] == "version":
+            line = f"[{name}] 最新版本 {data.get('version') or '未知'}"
+            if data.get("date"):
+                line += f"（{data['date']}更新）"
+            line += f"\n  更新页：{SOURCES[key]['url']}"
+            return line
+        items = data.get("items") or []
+        limit = MAX_ITEMS_FULL if depth == "full" else MAX_ITEMS_BRIEF
+        lines = [f"[{name}] 最新动态（{len(items)} 条）："]
+        for item in items[:limit]:
+            line = f"- {item.get('date') or ''} {item.get('title') or ''}".rstrip()
+            if item.get("link"):
+                line += f" → {item['link']}"
+            if depth == "full" and item.get("teaser"):
+                line += f"\n  {item['teaser']}"
+            lines.append(line)
+        if len(items) > limit:
+            lines.append(f"…还有 {len(items) - limit} 条，想看更多可以传 month 或 force")
+        return "\n".join(lines)
+
+    async def _tool_detail(self, raw: str) -> str:
+        m = re.search(r"[?&]no=(\d+)", raw)
+        no = m.group(1) if m else raw.strip()
+        no = re.sub(r"^no:", "", no)
+        if not re.fullmatch(r"\d{1,8}", no):
+            return "detail 要帖子编号（如 2775）、no:2775 或文章 URL"
+        now = time.time()
+        cached = self._detail_cache.get(no)
+        if cached and now - cached[0] < 600:
+            return cached[1]
+        url = f"{DIARY_URL}?no={no}"
+        raw_html = await self._get(url)
+        if raw_html is None:
+            return f"抓取 {url} 失败（网络或页面不可达）"
+        parsed = await asyncio.to_thread(parse_article, raw_html, self.detail_max_chars)
+        if not parsed.get("body"):
+            return f"抓到了 {url}，但解析不到正文（可能页面改版）"
+        title = parsed.get("title") or f"帖子 {no}"
+        date = parsed.get("date") or ""
+        header = f"[KISS公告 {no}] {title}"
+        if date:
+            header += f"\n{date}"
+        header += f"\n{url}"
+        body = f"\n正文摘要（{len(parsed['body'])} 字）：\n{parsed['body']}"
+        text = header + body
+        self._detail_cache[no] = (now, text)
+        if len(self._detail_cache) > 50:
+            self._detail_cache = dict(sorted(self._detail_cache.items(), key=lambda kv: kv[1][0])[-30:])
+        return text
+
+    async def _tool_month(self, month: str, kw: str, depth: str) -> str:
+        if not re.fullmatch(r"\d{6}", month):
+            return "month 格式要 YYYYMM，例如 202608"
+        now = time.time()
+        cached = self._month_cache.get(month)
+        immutable = month < self._dt().strftime("%Y%m")
+        if cached and (immutable or now - cached[0] < 300):
+            items = cached[1]
+        else:
+            url = f"{DIARY_URL}?date={month}"
+            raw = await self._get(url)
+            if raw is None:
+                return f"{month} 抓取失败（网络或页面不可达）"
+            items = await asyncio.to_thread(parse_diary_list, raw)
+            self._month_cache[month] = (now, items)
+        if kw:
+            items = [i for i in items if kw in (i.get("title") or "").lower()]
+        if not items:
+            return f"{month} 没抓到公告（可能月份太早、页面结构变了，或该关键词无匹配）"
+        if depth == "full":
+            items = [dict(i) for i in items]
+            await self._attach_bodies(items)
+        lines = [f"[KISS公告 {month}] {len(items)} 条："]
+        for item in items[:MAX_ITEMS_FULL if depth == "full" else MAX_ITEMS_BRIEF]:
+            line = f"- {item.get('date') or ''} {item.get('title') or ''}".rstrip()
+            if item.get("link"):
+                line += f" → {item['link']}"
+            if depth == "full" and item.get("excerpt"):
+                line += f"\n  {item['excerpt']}"
+            lines.append(line)
+        return "\n".join(lines)
+
+    async def _attach_bodies(self, items: List[Dict[str, Any]]) -> None:
+        targets = [i for i in items if i.get("link") and not i.get("excerpt")][:BODY_ITEMS_FULL]
         if not targets:
             return
-        texts = await asyncio.gather(
-            *[asyncio.to_thread(_fetch_item_text, it.get("link") or "",
-                                it.get("_base") or "") for it in targets]
-        )
-        for it, txt in zip(targets, texts):
-            if txt:
-                it["excerpt"] = txt
+        sem = asyncio.Semaphore(2)
 
-    # ==================== 命令 ====================
+        async def one(item):
+            async with sem:
+                try:
+                    return await asyncio.wait_for(self._fetch_article_body(item["link"]), 8)
+                except Exception:
+                    return ""
+
+        texts = await asyncio.gather(*(one(i) for i in targets))
+        for item, text in zip(targets, texts):
+            if text:
+                item["excerpt"] = text
+
+    async def _fetch_article_body(self, link: str) -> str:
+        raw = await self._get(link)
+        if not raw:
+            return ""
+        parsed = await asyncio.to_thread(parse_article, raw, BODY_EXCERPT_CHARS)
+        return parsed.get("body") or ""
+
+    # ---------------- 命令 ----------------
 
     @on.im_message(priority=Priority.HIGH)
     async def on_cmd(self, event: KiraMessageEvent, *_):
         if not self.enabled or not self.enable_command:
             return
-        text = "".join(m.text for m in event.message.chain if isinstance(m, Text)).strip()
+        try:
+            text = "".join(m.text for m in event.message.chain if isinstance(m, Text)).strip()
+        except Exception:
+            return
         cmd = self._match_command(text)
         if cmd is None:
             return
@@ -674,7 +1797,7 @@ class KissInfoPlugin(BasePlugin):
         try:
             await self._handle_cmd(event, arg)
         except Exception:
-            logger.exception("[kiss-info] 命令处理失败")
+            logger.exception("[kiss-info] command failed")
         event.discard()
 
     def _match_command(self, text: str) -> Optional[str]:
@@ -682,117 +1805,166 @@ class KissInfoPlugin(BasePlugin):
             return None
         hit = None
         for c in self.commands:
-            if text.startswith(c) and (hit is None or len(c) > len(hit)):
-                hit = c
+            if text == c or re.match(rf"^{re.escape(c)}(?:\s|$)", text):
+                if hit is None or len(c) > len(hit):
+                    hit = c
         return hit
 
     @staticmethod
     def _sender_id(event: KiraMessageEvent) -> str:
-        """取发送者 ID：3.0/2.x 都在 event.message.sender 上（哨兵字段 user_id 不存在）。"""
         try:
             sender = getattr(getattr(event, "message", None), "sender", None)
-            sid = getattr(sender, "user_id", "") if sender is not None else ""
-            return str(sid or "")
+            return str(getattr(sender, "user_id", "") or "")
         except Exception:
             return ""
 
-    async def _reply(self, event: KiraMessageEvent, text: str):
-        """把文本回给当前会话（KiraMessageEvent 上没有 reply 方法，走统一发送入口）。"""
+    async def _reply(self, event: KiraMessageEvent, text: str) -> None:
         try:
-            sid = event.session.sid
-        except Exception:
-            return
-        await self.ctx.send_message_chain(sid, MessageChain([Text(text)]))
+            await self.ctx.send_message_chain(event.session.sid, MessageChain([Text(text)]))
+        except Exception as exc:
+            logger.warning(f"[kiss-info] reply failed: {exc}")
 
-    async def _handle_cmd(self, event: KiraMessageEvent, arg: str):
+    def _owner_ok(self, uid: str) -> bool:
+        # 白名单：为空 = 不限制（所有人可用）；非空 = 只认列表里的 ID
+        return not self.owner_ids or str(uid) in self.owner_ids
+
+    async def _handle_cmd(self, event: KiraMessageEvent, arg: str) -> None:
         sender = self._sender_id(event)
         parts = arg.split()
         sub = parts[0] if parts else "查"
-
         if sub == "查":
-            data = await self._check_cached()
-            msgs = [_format(d, self.content_depth) for d in data] or ["KISS 各源暂无数据"]
+            await self._refresh(False)
+            data = self._current_data()
+            msgs = [self._format_source(d, self.content_depth) for d in data] or ["KISS 各源暂无数据"]
         elif sub == "详情":
-            changes, errors = await self._check_all(force=True)
-            msgs = [_format(d, "full") for d in (changes + errors)] or ["暂无数据"]
+            await self._refresh(True)
+            data = self._current_data()
+            msgs = [self._format_source(d, "full") for d in data] or ["暂无数据"]
+        elif sub == "看":
+            if len(parts) < 2:
+                msgs = ["用法：/kiss 看 2775"]
+            else:
+                await self._reply(event, await self._tool_detail(parts[1]))
+                return
         elif sub == "历史":
             if len(parts) < 2:
                 msgs = ["用法：/kiss 历史 YYYYMM（如 202608）"]
             else:
-                yyyymm = parts[1]
-                if not re.fullmatch(r"\d{6}", yyyymm):
-                    msgs = ["月份格式不对，要 YYYYMM 如 202608"]
-                else:
-                    items = await self._fetch_month(yyyymm)
-                    if not items:
-                        msgs = [f"{yyyymm} 月没抓到公告，可能月份太早或页面结构变了"]
-                    else:
-                        lines = [f"{yyyymm} 月 KISS 公告（{len(items)}条）："]
-                        for it in items:
-                            lines.append(f"- {it['date']} {it['title']}")
-                        msgs = ["\n".join(lines)]
+                msgs = [await self._tool_month(parts[1], "", self.content_depth)]
         elif sub == "推送":
-            if sender != OWNER_ID:
-                msgs = ["只有主人能配置这个插件哦"]
-            elif len(parts) < 2:
+            if not self._owner_ok(sender):
+                return  # 非白名单：静默忽略，不投递任何回复
+            if len(parts) < 2:
                 msgs = ["用法：/kiss 推送 群号 或 QQ号（可多个，空格分隔）"]
             else:
-                full = [self._normalize_target(t) for t in parts[1:]]
-                full = [t for t in full if t]
-                await self._update_config({"push_targets": full, "auto_check": True})
-                msgs = [f"已配置推送作用域：{full}，有更新时会推送到这些目标"]
+                adapter = getattr(getattr(event, "session", None), "adapter_name", "") or "qq"
+                targets = [self._normalize_target(t, adapter) for t in parts[1:]]
+                targets = [t for t in targets if t]
+                if not targets:
+                    msgs = ["没有识别到有效目标"]
+                else:
+                    await self._update_config({"push_targets": targets, "auto_check": True})
+                    msgs = [f"已配置推送目标：{targets}，检测到新增时会推送"]
         elif sub == "开":
-            if sender != OWNER_ID:
-                msgs = ["只有主人能配置这个插件哦"]
-            else:
-                await self._update_config({"auto_check": True})
-                state = "已开启自动推送" if self.push_targets else "已开启自动检查，但还没配置推送目标（/kiss 推送 群号）"
-                msgs = [state]
+            if not self._owner_ok(sender):
+                return
+            await self._update_config({"auto_check": True})
+            msgs = ["已开启自动检查" + ("" if self.push_targets else "（但还没配置推送目标）")]
         elif sub == "关":
-            if sender != OWNER_ID:
-                msgs = ["只有主人能配置这个插件哦"]
-            else:
-                await self._update_config({"auto_check": False})
-                msgs = ["已关闭自动推送"]
+            if not self._owner_ok(sender):
+                return
+            await self._update_config({"auto_check": False})
+            msgs = ["已关闭自动检查"]
+        elif sub == "状态":
+            msgs = [self._status_text()]
         else:
-            msgs = ["用法：/kiss 查 | 详情 | 历史 YYYYMM | 推送 群号 | 开 | 关"]
-
+            msgs = ["用法：/kiss 查 | 详情 | 看 <编号> | 历史 YYYYMM | 推送 <目标> | 开 | 关 | 状态"]
         for m in msgs:
             await self._reply(event, m)
 
     @staticmethod
-    def _normalize_target(raw: str) -> str:
-        """把用户输入规范成作用域 ID：裸数字→qq:gm:<号>；已带 adapter:type:id 的原样保留。"""
+    def _normalize_target(raw: str, adapter: str) -> str:
         t = str(raw or "").strip()
         if not t:
             return ""
         if t.isdigit():
-            return f"qq:gm:{t}"
-        return t
+            return f"{adapter}:gm:{t}"
+        if t.count(":") == 1:
+            return f"{adapter}:{t}"
+        if t.count(":") == 2:
+            return t
+        return ""
 
-    async def _update_config(self, updates: dict) -> bool:
-        """改插件配置：内存 + 落盘（data/config/plugins/<id>.json），并同步后台任务。
+    def _status_text(self) -> str:
+        lines = ["KISS 情报 v2.0.0"]
+        lines.append(f"启用：{'是' if self.enabled else '否'}｜自动检查：{'是' if self.auto_check else '否'}"
+                     f"｜日报：{'每天 ' + self.daily_push_time if self.daily_push else '关'}"
+                     f"{'（always）' if self.daily_push and self.daily_push_always else ''}")
+        now = time.time()
+        if self.auto_check and self._task:
+            nxt = self._next_round_at if self._next_round_at > now else now
+            lines.append(f"下次检查：{self._stamp(nxt)}")
+        if self.daily_push and self._digest_spec:
+            nxt = self._next_digest_at if self._next_digest_at > now else now
+            lines.append(f"下次日报：{self._stamp(nxt)}")
+        for key in self.source_keys:
+            src = self._state["sources"].get(key) or {}
+            name = SOURCES[key]["name"]
+            if not src:
+                lines.append(f"- {name}：未抓取")
+                continue
+            ok_at = self._stamp(float(src.get("last_ok") or 0)) if src.get("last_ok") else "-"
+            fails = int(src.get("fails") or 0)
+            extra = ""
+            if SOURCES[key]["kind"] == "version":
+                extra = " / ".join(src.get("latest_versions") or []) or "-"
+            else:
+                extra = f"{len(src.get('items') or [])} 条"
+            lines.append(f"- {name}：{ok_at}（{extra}）" + (f" 失败{fails}次" if fails else ""))
+        lines.append(f"待推送：{self._pending_count()}｜目标：{len(self.push_targets)}")
+        if self.push_targets:
+            for t in self.push_targets:
+                meta = self._state["targets"].get(t) or {}
+                lines.append(f"- {t}：已送到 seq={meta.get('last_seq', 0)}"
+                             f"｜日报 {meta.get('last_digest_date') or '-'}")
+        if self._schedule_errors or self._digest_errors:
+            lines.append("配置问题：" + "；".join((self._schedule_errors + self._digest_errors)[:5]))
+        return "\n".join(lines)
 
-        注：这里写的是**真实的插件配置**，面板与框架读的就是它；
-        历史版本写的是 data/plugin_data/kiss_info_config.json（没人读，等于没生效）。
-        """
+    async def _update_config(self, updates: Dict[str, Any]) -> bool:
         try:
-            sec = self.plugin_cfg.setdefault("section_main", {})
-            for k, v in updates.items():
-                sec[k] = v
-                if k == "push_targets":
-                    self.push_targets = self._as_list(v)
-                elif k == "auto_check":
-                    self.auto_check = bool(v)
+            was_auto = self.auto_check
+            main_sec = self.plugin_cfg.setdefault("section_main", {})
+            sch_sec = self.plugin_cfg.setdefault("section_schedule", {})
+            for key, value in updates.items():
+                if key in ("auto_check", "check_interval", "check_schedule", "daily_push"):
+                    sch_sec[key] = value
+                else:
+                    main_sec[key] = value
             path = get_config_path() / "plugins" / f"{PLUGIN_ID}.json"
             await asyncio.to_thread(path.parent.mkdir, parents=True, exist_ok=True)
-            await asyncio.to_thread(
-                path.write_text,
-                json.dumps(self.plugin_cfg, ensure_ascii=False, indent=4),
-                "utf-8",
-            )
-            self._sync_auto_task()
+            data = json.dumps(self.plugin_cfg, ensure_ascii=False, indent=4)
+
+            def write():
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(data, encoding="utf-8")
+                os.replace(tmp, path)
+
+            await asyncio.to_thread(write)
+            try:
+                mgr = getattr(self.ctx, "plugin_mgr", None)
+                if mgr is not None and isinstance(getattr(mgr, "plugin_configs", None), dict):
+                    mgr.plugin_configs[PLUGIN_ID] = self.plugin_cfg
+            except Exception:
+                pass
+            self._parse_config()
+            self._sync_targets()
+            self._recompute_timers(initial=False)
+            if self.auto_check and not was_auto:
+                self._next_round_at = 0.0
+            self._sync_task()
+            self._wake.set()
             return True
-        except Exception as e:
-            logger.error(f"[kiss-info] 配置回写失败: {e}")
+        except Exception as exc:
+            logger.error(f"[kiss-info] config write failed: {exc}")
             return False
