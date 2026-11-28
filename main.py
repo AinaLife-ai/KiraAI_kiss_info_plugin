@@ -1853,8 +1853,8 @@ class KissInfoPlugin(BasePlugin):
                 msgs = [await self._tool_month(parts[1], "", self.content_depth)]
         elif sub == "推送":
             if not self._owner_ok(sender):
-                msgs = ["你不是主人：owner_ids 白名单不允许（留空 = 所有人可用）"]
-            elif len(parts) < 2:
+                return  # 非白名单：静默忽略，不投递任何回复
+            if len(parts) < 2:
                 msgs = ["用法：/kiss 推送 群号 或 QQ号（可多个，空格分隔）"]
             else:
                 adapter = getattr(getattr(event, "session", None), "adapter_name", "") or "qq"
@@ -1867,16 +1867,14 @@ class KissInfoPlugin(BasePlugin):
                     msgs = [f"已配置推送目标：{targets}，检测到新增时会推送"]
         elif sub == "开":
             if not self._owner_ok(sender):
-                msgs = ["你不是主人：owner_ids 白名单不允许（留空 = 所有人可用）"]
-            else:
-                await self._update_config({"auto_check": True})
-                msgs = ["已开启自动检查" + ("" if self.push_targets else "（但还没配置推送目标）")]
+                return
+            await self._update_config({"auto_check": True})
+            msgs = ["已开启自动检查" + ("" if self.push_targets else "（但还没配置推送目标）")]
         elif sub == "关":
             if not self._owner_ok(sender):
-                msgs = ["你不是主人：owner_ids 白名单不允许（留空 = 所有人可用）"]
-            else:
-                await self._update_config({"auto_check": False})
-                msgs = ["已关闭自动检查"]
+                return
+            await self._update_config({"auto_check": False})
+            msgs = ["已关闭自动检查"]
         elif sub == "状态":
             msgs = [self._status_text()]
         else:
