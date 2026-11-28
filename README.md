@@ -18,7 +18,7 @@
 | 调度 | 固定 `sleep(check_interval)` | 秒数/单位/cron 列表 + 按源节流 |
 | 日报 | 无 | 独立时钟；有新增才发 / 强制刷新发当前最新 |
 | 细查 | `full` 抓错正文容器 | `detail=2775` 抓真正文（≤1200 字） |
-| 主人 | 硬编码 QQ | `owner_ids`，留空=写命令禁用 |
+| 主人 | 硬编码 QQ | `owner_ids`，留空=所有人可用 |
 | 网络 | urllib + 全局锁 | httpx 连接复用 + 每源单飞 |
 | 缓存 | 非原子、每轮写、永不过期 | 原子写、脏标记、TTL |
 
@@ -49,7 +49,7 @@
 
 ### 想每天固定看一次
 
-`daily_push=true` + `daily_push_time="09:00"`。
+`daily_push=true` + `daily_push_time=["09:00"]`（可以写多行，例如 `["09:00", "21:00"]`）。
 
 - `daily_push_always=false`：只有自上次日报以来有新情报才发；没有就不发。
 - `daily_push_always=true`：到点强制重抓一次，把**当前最新**（版本号 + 最近公告）发出来，不管是不是新的。
@@ -73,7 +73,7 @@ list，一行一个：
 多行取并集（最近的那个触发点）。`#` 开头忽略；非法行进日志并跳过。
 
 - 秒数下限 `min_check_gap`（默认 60）。
-- `check_schedule` 留空时回落到旧版 `check_interval`。
+- `check_schedule` 留空则用默认 300 秒。
 - **全局节拍是上限**；`source_poll` 只能让某个源更慢，不能更快：
 
 ```
@@ -120,7 +120,7 @@ dlc_shop=15m
 日报（有新增）：
 
 ```
-【KISS 日报】到今天 09:00 为止，官网新增 3 条。…
+【KISS 日报】09:00：自上次日报以来，官网新增 3 条。…
 ```
 
 日报（无新增、`always=true`）：
@@ -180,7 +180,8 @@ dlc_shop=15m
 | `/kiss 开` / `/kiss 关` | 开关自动检查；需要主人 |
 | `/kiss 状态` | 下次检查/下次日报/各源状态/待推送条数；纯本地 |
 
-主人由 `owner_ids` 配置；**留空 = 写命令禁用**（只读查询不受影响）。
+主人由 `owner_ids` 配置；**留空 = 不限制（所有人可用）**；填了则只认白名单里的号。
+非白名单用户发写命令（推送/开/关）会被**静默忽略**，不投递任何回复。
 
 ---
 
@@ -201,7 +202,7 @@ dlc_shop=15m
 | max_items_per_push | 8 | 单条上限 |
 | push_debounce_sec | 60 | 突发合并 |
 | push_on_first_run | 关 | 首次是否推历史 |
-| owner_ids | 空 | 写命令白名单 |
+| owner_ids | 空 | 写命令白名单；空=所有人可用 |
 | detail_max_chars | 1200 | 单篇正文上限 |
 
 ### 检查与推送节奏
@@ -210,13 +211,12 @@ dlc_shop=15m
 | --- | --- | --- |
 | auto_check | 关 | 自动检查 |
 | check_schedule | `["300"]` | 秒数/单位/cron 列表 |
-| check_interval | 86400 | 旧版回落 |
 | min_check_gap | 60 | 秒数下限 |
 | source_poll | `news=0` + 版本页/DLC `15m` | 按源节流 |
 | version_page_max_kb | 32 | 版本页提前截断 |
 | tool_cache_ttl | 300 | 工具缓存有效期 |
 | daily_push | 关 | 每日日报 |
-| daily_push_time | `09:00` | HH:MM 或 cron |
+| daily_push_time | `["09:00"]` | list，一行一个；HH:MM 或 cron；每天可多个 |
 | daily_push_always | 关 | 无新也发当前最新 |
 | digest_coalesce_sec | 300 | 与即时推送去重 |
 
@@ -229,13 +229,13 @@ dlc_shop=15m
 ## 从 1.0.1 升级
 
 - 配置：新字段由插件系统自动补默认值，不用手工改。
-- 旧 `check_interval`：如果它不是默认的 86400，升级后会保留为检查间隔（一次性迁移，之后以 `check_schedule` 为准）。
+- 旧 `check_interval` 不再读取：统一用 `check_schedule`，默认 300 秒。
 - 旧缓存：自动迁移为基线，**不会重新推历史**。
 - 行为变化：
   - 博客检测从 diary 首页换成 `/kiss/` 列表页（标题/链接/日期一致，多出摘要）。
   - CRC3D 从「首页」改成「更新页」，不再产生 `2026-11-02 7日（金）` 这种垃圾条目。
   - COM3D2 同时显示 2.x 和 2.5 的版本号（如 `2.49.5 / 3.49.5`）。
-  - 主人校验不再硬编码；要使用 `/kiss 开|关|推送` 必须先填 `owner_ids`。
+  - 主人校验不再硬编码；`owner_ids` 留空 = 所有人可用，填了则只认白名单。
 
 ---
 
@@ -266,8 +266,8 @@ A：第一次只建基线，避免把历史公告刷屏；`push_on_first_run=tru
 **Q：日报为什么没发？**
 A：`daily_push_always=false` 时，只有新情报才发；没有就静默。要每天都发就打开 `daily_push_always`。
 
-**Q：`/kiss 开` 提示没有主人？**
-A：填 `owner_ids`（插件面板），留空是故意的：写命令全部禁用。
+**Q：`/kiss 开` 没反应？**
+A：`owner_ids` 填了白名单，你的号不在里面——写命令会被静默忽略（不回复）。留空 `owner_ids` 就是不限制（所有人可用）。
 
 **Q：页面改版了怎么办？**
 A：列表解析为空会按「抓取失败」处理，不清空状态；连续失败会降级抓 diary 首页兜底。日志里会有 `页面解析为空`。
