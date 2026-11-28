@@ -8,71 +8,154 @@
         "type": "switch",
         "name": "启用插件",
         "default": true,
-        "hint": "关闭后工具与命令全部不生效"
+        "hint": "关闭后工具、命令、自动推送全部停止"
       },
       "enable_llm_tool": {
         "type": "switch",
         "name": "启用 LLM 工具",
         "default": true,
-        "hint": "是否注册 kiss_info_query 工具给 LLM 调用"
+        "hint": "是否把 kiss_info_query 注册给模型"
       },
       "enable_command": {
         "type": "switch",
         "name": "启用命令",
         "default": false,
-        "hint": "是否响应下方配置的触发命令，默认关"
+        "hint": "是否响应下方触发命令，默认关"
       },
       "commands": {
         "type": "list",
         "name": "触发命令",
-        "default": [
-          "/kiss"
-        ],
-        "hint": "每行一个命令，消息以命令前缀开头即触发，不限于斜杠式"
+        "default": ["/kiss"],
+        "hint": "每行一个命令；消息以命令开头（后面跟空格或结尾）才触发"
       },
       "content_depth": {
         "type": "string",
         "name": "默认内容深度",
-        "options": [
-          "brief",
-          "full"
-        ],
+        "options": ["brief", "full"],
         "default": "brief",
-        "hint": "brief=只版本号/标题，full=含具体内容"
-      },
-      "auto_check": {
-        "type": "switch",
-        "name": "自动检查更新",
-        "default": false,
-        "hint": "开启后按下方间隔自动检查并推送，默认关"
+        "hint": "brief=版本号/标题+链接；full=更多条目+摘要+链接"
       },
       "push_mode": {
         "type": "string",
         "name": "推送方式",
-        "options": [
-          "bot",
-          "raw"
-        ],
+        "options": ["bot", "raw"],
         "default": "bot",
-        "hint": "bot=把情报作为系统消息交给 AI，让它用自己的口吻播报（推荐）；raw=不经过 AI，直接把原文投递到目标会话"
+        "hint": "bot=把情报交给 AI，用它自己的口吻播报；raw=不经过 AI，直接投递整理好的原文"
       },
       "push_also_raw": {
         "type": "switch",
         "name": "同时机械投递原文",
         "default": false,
-        "hint": "开启后，除了让 AI 用自己的口吻播报，还会**同时**把整理好的原文直接投递一份到目标会话（两种都发，互不替代）。仅在「推送方式 = bot」时有效；选 raw 时本来就发原文，无需开启。"
-      },
-      "check_interval": {
-        "type": "integer",
-        "name": "自动检查间隔秒",
-        "default": 86400,
-        "hint": "自动检查间隔，默认1天"
+        "hint": "开启后先投递原文，再让 AI 播报一份；仅 push_mode=bot 时有效"
       },
       "push_targets": {
         "type": "list",
-        "name": "推送作用域目标",
+        "name": "推送目标",
         "default": [],
-        "hint": "每行一个目标，格式：群=qq:gm:群号，私聊=qq:dm:QQ号。留空则不推送"
+        "hint": "每行一个，格式 adapter:gm:群号 或 adapter:dm:QQ号，例如 qq:gm:123456；留空不推送"
+      },
+      "max_items_per_push": {
+        "type": "integer",
+        "name": "单条推送最多条数",
+        "default": 8,
+        "hint": "一次推送最多列几条；超出的较旧条目会跳过并提示用 /kiss 查"
+      },
+      "push_debounce_sec": {
+        "type": "integer",
+        "name": "推送合并窗口（秒）",
+        "default": 60,
+        "hint": "检测到新增后等这么久再发，把突发多条合并成一条；0=立即发"
+      },
+      "push_on_first_run": {
+        "type": "switch",
+        "name": "首次运行也推送历史",
+        "default": false,
+        "hint": "默认 false：第一次抓取只建基线，不把历史公告刷到群里"
+      },
+      "owner_ids": {
+        "type": "list",
+        "name": "主人 ID",
+        "default": [],
+        "hint": "允许 /kiss 推送|开|关 的 QQ 号，每行一个。留空=写命令全部禁用（只读的 /kiss 查、工具查询不受影响）；没有内置、没有硬编码"
+      },
+      "detail_max_chars": {
+        "type": "integer",
+        "name": "单篇正文上限（字）",
+        "default": 1200,
+        "hint": "detail=编号 / /kiss 看 编号 返回的正文最大字数"
+      }
+    }
+  },
+  "section_schedule": {
+    "type": "section",
+    "name": "检查与推送节奏",
+    "collapsed": false,
+    "fields": {
+      "auto_check": {
+        "type": "switch",
+        "name": "自动检查",
+        "default": false,
+        "hint": "开启后按下方计划自动检查，有新增才推送"
+      },
+      "check_schedule": {
+        "type": "list",
+        "name": "检查计划",
+        "default": ["300"],
+        "hint": "一行一个：300（秒）/ 5m / 2h / */10 * * * * / 0 9,21 * * * / 0 9 * * 1-5 / @daily；# 开头是注释。留空则回落到旧版 check_interval"
+      },
+      "check_interval": {
+        "type": "integer",
+        "name": "旧版检查间隔（秒）",
+        "default": 86400,
+        "hint": "仅当 check_schedule 为空时生效；老配置迁移时会保留你原来的值"
+      },
+      "min_check_gap": {
+        "type": "integer",
+        "name": "最小检查间隔（秒）",
+        "default": 60,
+        "hint": "秒数/间隔的下限，防止把官网打得太频繁"
+      },
+      "source_poll": {
+        "type": "list",
+        "name": "按源节流",
+        "default": ["news=0", "cm3d2=15m", "com3d2=15m", "crc3d=15m", "cres=15m", "dlc_shop=15m"],
+        "hint": "一行一个 源=间隔；0=跟随全局节拍。全局节拍是上限，这里只能让某个源更慢"
+      },
+      "version_page_max_kb": {
+        "type": "integer",
+        "name": "版本页读取上限（KB）",
+        "default": 32,
+        "hint": "版本页读到这么多就先解析；找不到版本号会自动补读整页。0=整页读完"
+      },
+      "tool_cache_ttl": {
+        "type": "integer",
+        "name": "工具缓存有效期（秒）",
+        "default": 300,
+        "hint": "工具查询命中缓存多久后重新抓；自动检查在跑时通常一直是新的"
+      },
+      "daily_push": {
+        "type": "switch",
+        "name": "每日定时推送",
+        "default": false,
+        "hint": "到点发日报；开启后即使 auto_check 关着也会在日报时间抓一次"
+      },
+      "daily_push_time": {
+        "type": "string",
+        "name": "每日推送时间",
+        "default": "09:00",
+        "hint": "HH:MM 或 cron（如 0 9 * * 1-5）；按 locale.TZ 时区"
+      },
+      "daily_push_always": {
+        "type": "switch",
+        "name": "无新也推当前最新",
+        "default": false,
+        "hint": "关：只有自上次日报以来有新情报才发，没有就不发；开：到点强制重抓一次，把当前最新（版本号+最近公告）发出来，不管是不是新的"
+      },
+      "digest_coalesce_sec": {
+        "type": "integer",
+        "name": "日报合并窗口（秒）",
+        "default": 300,
+        "hint": "刚推过即时新增时，这段时间内的日报不再重复列同一批条目；0=不合并"
       }
     }
   },
@@ -81,36 +164,12 @@
     "name": "数据源开关",
     "collapsed": true,
     "fields": {
-      "src_cm3d2": {
-        "type": "switch",
-        "name": "CM3D2 更新",
-        "default": true
-      },
-      "src_com3d2": {
-        "type": "switch",
-        "name": "COM3D2&2.5 更新",
-        "default": true
-      },
-      "src_crc3d": {
-        "type": "switch",
-        "name": "CRC3D 官网",
-        "default": true
-      },
-      "src_cres": {
-        "type": "switch",
-        "name": "CR EditSystem 更新",
-        "default": true
-      },
-      "src_news": {
-        "type": "switch",
-        "name": "KISS 公告",
-        "default": true
-      },
-      "src_dlc_shop": {
-        "type": "switch",
-        "name": "DLC 商店",
-        "default": true
-      }
+      "src_cm3d2": {"type": "switch", "name": "CM3D2 更新", "default": true},
+      "src_com3d2": {"type": "switch", "name": "COM3D2&2.5 更新", "default": true},
+      "src_crc3d": {"type": "switch", "name": "CRC3D 更新", "default": true},
+      "src_cres": {"type": "switch", "name": "CR EditSystem 更新", "default": true},
+      "src_news": {"type": "switch", "name": "KISS 公告", "default": true},
+      "src_dlc_shop": {"type": "switch", "name": "DLC 商店", "default": true}
     }
   }
 }
