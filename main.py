@@ -1027,6 +1027,34 @@ class KissInfoPlugin(BasePlugin):
         async with self._sem:
             return await self._http.get_text(url, max_bytes=max_bytes)
 
+    async def _fetch_dlc_items(self) -> Optional[List[Dict[str, Any]]]:
+        """DLC 分类页翻页：正常 1 页；一批全是新帖就继续翻，直到撞上已知条目或 10 页。
+
+        这样同一轮新增 4 / 7 / 10 条 DLC 帖都能全部归类，不会只取第一页 3 条。
+        冷启动（known 为空）取 2 页建基线，不刷更多历史。
+        """
+        items: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+        total_bytes = 0
+        cold = not self._state.get("known")
+        # 冷启动取 2 页（6 条）建基线，覆盖安装瞬间的突发；正常按需翻到已知或 10 页
+        for page in range(1, 3 if cold else 11):
+            url = DLC_URL if page == 1 else f"{DLC_URL}&page={page}"
+            raw = await self._get(url)
+            if raw is None:
+                return (items, total_bytes) if items else (None, total_bytes)
+            total_bytes += len(raw)
+            page_items = await asyncio.to_thread(parse_diary_list, raw)
+            if not page_items:
+                break
+            for item in page_items:
+                if item["key"] not in seen:
+                    seen.add(item["key"])
+                    items.append(item)
+            if any(item["key"] in self._state["known"] for item in page_items):
+                break
+        return items, total_bytes
+
     async def _fetch_source(self, key: str) -> Dict[str, Any]:
         src = SOURCES[key]
         try:
@@ -1045,6 +1073,15 @@ class KissInfoPlugin(BasePlugin):
                 return {"key": key, "kind": "version", "versions": parsed["versions"],
                         "version": parsed["version"], "date": parsed.get("date", ""),
                         "bytes": len(raw or "")}
+            if key == "dlc_shop":
+                items, nbytes = await self._fetch_dlc_items()
+                if items is None:
+                    return {"key": key, "error": "抓取失败"}
+                if not items:
+                    return {"key": key, "error": "页面解析为空（可能改版）"}
+                for item in items:
+                    item["source"] = key
+                return {"key": key, "kind": "blog", "items": items, "bytes": nbytes}
             raw = await self._get(src["url"])
             if raw is None:
                 return {"key": key, "error": "抓取失败"}
@@ -1788,7 +1825,8 @@ class KissInfoPlugin(BasePlugin):
             logger.warning(f"[kiss-info] reply failed: {exc}")
 
     def _owner_ok(self, uid: str) -> bool:
-        return bool(self.owner_ids) and str(uid) in self.owner_ids
+        # 白名单：为空 = 不限制（所有人可用）；非空 = 只认列表里的 ID
+        return not self.owner_ids or str(uid) in self.owner_ids
 
     async def _handle_cmd(self, event: KiraMessageEvent, arg: str) -> None:
         sender = self._sender_id(event)
@@ -1815,7 +1853,7 @@ class KissInfoPlugin(BasePlugin):
                 msgs = [await self._tool_month(parts[1], "", self.content_depth)]
         elif sub == "推送":
             if not self._owner_ok(sender):
-                msgs = ["未配置主人或你不是主人：请在插件面板设置 owner_ids（留空=写命令禁用）"]
+                msgs = ["你不是主人：owner_ids 白名单不允许（留空 = 所有人可用）"]
             elif len(parts) < 2:
                 msgs = ["用法：/kiss 推送 群号 或 QQ号（可多个，空格分隔）"]
             else:
@@ -1829,13 +1867,13 @@ class KissInfoPlugin(BasePlugin):
                     msgs = [f"已配置推送目标：{targets}，检测到新增时会推送"]
         elif sub == "开":
             if not self._owner_ok(sender):
-                msgs = ["未配置主人或你不是主人：请在插件面板设置 owner_ids（留空=写命令禁用）"]
+                msgs = ["你不是主人：owner_ids 白名单不允许（留空 = 所有人可用）"]
             else:
                 await self._update_config({"auto_check": True})
                 msgs = ["已开启自动检查" + ("" if self.push_targets else "（但还没配置推送目标）")]
         elif sub == "关":
             if not self._owner_ok(sender):
-                msgs = ["未配置主人或你不是主人：请在插件面板设置 owner_ids（留空=写命令禁用）"]
+                msgs = ["你不是主人：owner_ids 白名单不允许（留空 = 所有人可用）"]
             else:
                 await self._update_config({"auto_check": False})
                 msgs = ["已关闭自动检查"]
