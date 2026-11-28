@@ -600,6 +600,7 @@ class KissInfoPlugin(BasePlugin):
     def _parse_config(self) -> None:
         sec = self.plugin_cfg.get("section_main", {}) or {}
         sch = self.plugin_cfg.get("section_schedule", {}) or {}
+        sch.pop("check_interval", None)  # v1 遗留字段：不再读取，也不再写回
         srcs = self.plugin_cfg.get("section_sources", {}) or {}
 
         self.enabled = bool(sec.get("enabled", True))
