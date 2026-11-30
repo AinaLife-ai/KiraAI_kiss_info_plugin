@@ -1,10 +1,10 @@
 {
   "plugin_id": "kiss_info_plugin",
   "display_name": "KISS 官方情报",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": "紫小贱",
   "icon": "icon.png",
-  "description": "盯住 KISS 官网：COM3D2/CM3D2/CRC3D/CR EditSystem 的版本号、官方公告、活动、DLC。列表页增量检测，只推新增；支持秒数/cron 检查计划、按源节流、每日日报、单篇细查。",
+  "description": "盯住 KISS 官网：COM3D2/CM3D2/CRC3D/CR EditSystem 的版本号、官方公告、活动、DLC。列表页增量检测，只推新增；支持秒数/cron 检查计划、按源节流、每日日报、单篇细查、指令合并转发、代理自动识别与权限分层。",
   "core_version": ">=2.29.7",
   "repo": "https://github.com/znq19/KiraAI_kiss_info_plugin",
   "tags": [

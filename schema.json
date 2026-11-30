@@ -74,9 +74,15 @@
       },
       "owner_ids": {
         "type": "list",
-        "name": "主人 ID",
+        "name": "指令白名单",
         "default": [],
-        "hint": "允许 /kiss 推送|开|关 的 QQ 号，每行一个。留空 = 不限制（所有人可用）；填了则只认这些号。没有内置、没有硬编码"
+        "hint": "允许使用 /kiss 命令（读+写）的 QQ 号，每行一个。留空 = 所有人可用；非空 = 只认这些号"
+      },
+      "admin_ids": {
+        "type": "list",
+        "name": "控制命令管理员",
+        "default": [],
+        "hint": "允许使用控制类命令（/kiss 开|关|推送）的 QQ 号，每行一个。留空 = 没人可用（只能面板改）；非空 = 只认这些号"
       },
       "detail_max_chars": {
         "type": "integer",
@@ -150,6 +156,90 @@
         "name": "日报合并窗口（秒）",
         "default": 300,
         "hint": "刚推过即时新增时，这段时间内的日报不再重复列同一批条目；0=不合并"
+      }
+    }
+  },
+  "section_forward": {
+    "type": "section",
+    "name": "合并转发",
+    "collapsed": false,
+    "fields": {
+      "forward_enabled": {
+        "type": "switch",
+        "name": "启用合并转发",
+        "default": true,
+        "hint": "指令输出和自动机械投递都合并成一张转发卡片；不支持转发的平台自动回退普通消息"
+      },
+      "forward_threshold": {
+        "type": "integer",
+        "name": "合并阈值（字）",
+        "default": 0,
+        "hint": "0 = 总是合并；大于 0 时，单条且字数低于阈值才发普通消息"
+      },
+      "forward_node_max_chars": {
+        "type": "integer",
+        "name": "单节点字数上限",
+        "default": 800,
+        "hint": "超过就拆成多个节点（带 (1/N) 前缀）"
+      },
+      "forward_api_timeout": {
+        "type": "integer",
+        "name": "转发接口超时（秒）",
+        "default": 60,
+        "hint": "NapCat send_action 的超时；失败重试会用更短超时"
+      },
+      "forward_fallback_plain": {
+        "type": "switch",
+        "name": "转发失败降级普通消息",
+        "default": true,
+        "hint": "指令卡片转发失败时降级为普通消息；关闭则只发一条失败提示。自动推送始终回退普通消息，不会丢情报"
+      },
+      "forward_header": {
+        "type": "switch",
+        "name": "卡片标题节点",
+        "default": true,
+        "hint": "第一个节点显示「KISS 情报 · 命令 · 时间」"
+      },
+      "forward_append_guide": {
+        "type": "switch",
+        "name": "追加总帮助节点",
+        "default": true,
+        "hint": "指令卡片最后附加一条 /kiss 用法；自动推送不加"
+      },
+      "forward_guide_text": {
+        "type": "list",
+        "name": "自定义帮助文案",
+        "default": [],
+        "hint": "每行一条；留空用内置 /kiss 用法"
+      }
+    }
+  },
+  "section_network": {
+    "type": "section",
+    "name": "网络与代理",
+    "collapsed": false,
+    "fields": {
+      "proxy": {
+        "type": "string",
+        "name": "代理",
+        "default": "auto",
+        "hint": "auto = 自动（显式配置 > 环境变量 > Windows 系统代理 > 本地 7890/7897/10809 > 直连）；direct = 强制直连；也可填 http://127.0.0.1:7890"
+      },
+      "http_connect_timeout": {
+        "type": "integer",
+        "name": "连接超时（秒）",
+        "default": 10
+      },
+      "http_read_timeout": {
+        "type": "integer",
+        "name": "读取超时（秒）",
+        "default": 30
+      },
+      "http_retries": {
+        "type": "integer",
+        "name": "请求重试次数",
+        "default": 2,
+        "hint": "包含首次请求；1-3"
       }
     }
   },

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""KISS 官方情报插件（kiss_info_plugin）v2.0.0
+"""KISS 官方情报插件（kiss_info_plugin）v2.1.0
 
 - 检测：博客列表页 /kiss/（动态、9 条）+ 四个版本页；diary 翻页只做回补
 - 调度：秒数 / 单位 / cron 列表 + 按源节流 + 每天固定日报
@@ -18,6 +18,8 @@ import json
 import os
 import random
 import re
+import socket
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -38,11 +40,13 @@ from core.chat.message_utils import KiraMessageEvent, KiraMessageBatchEvent, Kir
 from core.utils.path_utils import get_config_path
 
 PLUGIN_ID = "kiss_info_plugin"
+VERSION = "2.1.0"
 STATE_VERSION = 3
 USER_AGENT = "Mozilla/5.0 (KISS-Info-Bot; +https://github.com/znq19/KiraAI_kiss_info_plugin)"
 
 DEFAULT_INTERVAL = 300
 DEFAULT_SCHEDULE = [str(DEFAULT_INTERVAL)]
+PROBE_PORTS = (7890, 7897, 10809)
 DEFAULT_SOURCE_POLL = [
     "news=0",
     "cm3d2=15m",
@@ -476,61 +480,221 @@ def _urllib_get(url: str, max_bytes: int = 0) -> Optional[str]:
         return None
 
 
+def _normalize_proxy(value: str) -> Optional[str]:
+    v = (value or "").strip()
+    if not v:
+        return None
+    # WinINET 形式：http=127.0.0.1:7890;https=127.0.0.1:7890
+    if "=" in v and "://" not in v:
+        parts: Dict[str, str] = {}
+        for seg in v.split(";"):
+            k, _, val = seg.partition("=")
+            if val:
+                parts[k.strip().lower()] = val.strip()
+        v = parts.get("https") or parts.get("http") or ""
+        if not v:
+            return None
+    if "://" not in v:
+        v = "http://" + v
+    return v
+
+
+def _windows_system_proxy() -> Optional[str]:
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        )
+        try:
+            enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
+            if not enabled:
+                return None
+            server, _ = winreg.QueryValueEx(key, "ProxyServer")
+        finally:
+            winreg.CloseKey(key)
+        return _normalize_proxy(str(server))
+    except Exception:
+        return None
+
+
+def _port_open(host: str, port: int, timeout: float = 0.15) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def resolve_proxy(pref: str) -> Tuple[Optional[str], str]:
+    """Resolve proxy: explicit > env > Windows system > local ports > direct.
+
+    Runs in a worker thread (socket probes must not block the event loop).
+    """
+    raw = (pref or "").strip()
+    low = raw.lower()
+    if low in ("direct", "none", "off"):
+        return None, "direct"
+    if low and low != "auto":
+        return _normalize_proxy(raw), "config"
+    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        value = os.environ.get(key, "").strip()
+        if value:
+            return _normalize_proxy(value), f"env:{key}"
+    system = _windows_system_proxy()
+    if system:
+        return system, "windows-system"
+    for port in PROBE_PORTS:
+        if _port_open("127.0.0.1", port):
+            return f"http://127.0.0.1:{port}", f"local:{port}"
+    return None, "direct"
+
+
 class _Http:
     def __init__(self) -> None:
         self._client = None
         self._lock = asyncio.Lock()
+        self._proxy_url: Optional[str] = None
+        self._proxy_source = "direct"
+        self._connect_timeout = 10.0
+        self._read_timeout = 30.0
+        self._retries = 2
+        self._errors: Dict[str, str] = {}
+        self._proxy_fallback_done = False
+
+    async def configure(self, proxy: Optional[str], source: str, *,
+                        connect_timeout: float = 10.0, read_timeout: float = 30.0,
+                        retries: int = 2) -> None:
+        async with self._lock:
+            await self._close_locked()
+            self._proxy_url = proxy
+            self._proxy_source = source
+            self._connect_timeout = max(3.0, float(connect_timeout))
+            self._read_timeout = max(5.0, float(read_timeout))
+            self._retries = max(1, min(3, int(retries)))
+            self._proxy_fallback_done = False
+            self._errors.clear()
+
+    async def _close_locked(self) -> None:
+        if self._client is not None:
+            try:
+                await self._client.aclose()
+            except Exception:
+                pass
+            self._client = None
+
+    async def _build_client(self, proxy: Optional[str]):
+        return httpx.AsyncClient(
+            headers={"User-Agent": USER_AGENT, "Accept-Language": "ja,en;q=0.8,zh;q=0.6"},
+            follow_redirects=True,
+            proxy=proxy,
+            trust_env=False,
+            limits=httpx.Limits(max_connections=6, max_keepalive_connections=4),
+            timeout=httpx.Timeout(connect=self._connect_timeout, read=self._read_timeout,
+                                  write=10.0, pool=5.0),
+        )
 
     async def _get_client(self):
         if httpx is None:
             return None
         async with self._lock:
             if self._client is None:
-                self._client = httpx.AsyncClient(
-                    headers={"User-Agent": USER_AGENT, "Accept-Language": "ja,en;q=0.8,zh;q=0.6"},
-                    follow_redirects=True,
-                    limits=httpx.Limits(max_connections=6, max_keepalive_connections=4),
-                    timeout=httpx.Timeout(connect=8.0, read=25.0, write=10.0, pool=5.0),
-                )
+                try:
+                    self._client = await self._build_client(self._proxy_url)
+                except Exception as exc:
+                    logger.warning(f"[kiss-info] 代理客户端初始化失败（{self._proxy_url}）：{exc}；改直连")
+                    self._proxy_url = None
+                    self._proxy_source = "direct(client-fallback)"
+                    self._client = await self._build_client(None)
             return self._client
+
+    def last_error(self, url: str) -> str:
+        return self._errors.get(url, "")
+
+    def proxy_info(self) -> Tuple[Optional[str], str]:
+        return self._proxy_url, self._proxy_source
+
+    async def _read_once(self, client, url: str, max_bytes: int) -> Tuple[Optional[str], int]:
+        async with client.stream("GET", url) as resp:
+            if resp.status_code >= 400:
+                return None, resp.status_code
+            chunks: List[bytes] = []
+            total = 0
+            async for chunk in resp.aiter_bytes():
+                chunks.append(chunk)
+                total += len(chunk)
+                if max_bytes and total >= max_bytes:
+                    break
+            return _decode(b"".join(chunks), _charset(resp.headers.get("content-type", ""))), resp.status_code
+
+    async def _try_direct(self, url: str, max_bytes: int) -> Optional[str]:
+        async with self._lock:
+            await self._close_locked()
+            self._proxy_url = None
+            self._proxy_source = "direct(after-fallback)"
+            try:
+                self._client = await self._build_client(None)
+            except Exception as exc:
+                self._errors[url] = f"direct client: {type(exc).__name__}: {exc}"
+                return None
+            client = self._client
+        try:
+            text, status = await self._read_once(client, url, max_bytes)
+            if text is not None:
+                self._errors.pop(url, None)
+                logger.warning("[kiss-info] 代理请求失败，已自动改为直连（本会话生效）")
+                return text
+            self._errors[url] = f"HTTP {status}"
+            return None
+        except Exception as exc:
+            self._errors[url] = f"{type(exc).__name__}: {exc}"
+            return None
 
     async def get_text(self, url: str, *, max_bytes: int = 0) -> Optional[str]:
         client = await self._get_client()
         if client is None:
-            return await asyncio.to_thread(_urllib_get, url, max_bytes)
+            text = await asyncio.to_thread(_urllib_get, url, max_bytes)
+            if text is None:
+                self._errors[url] = "urllib failed"
+            return text
         last_exc = None
-        for attempt in range(2):
+        last_status = 0
+        for attempt in range(self._retries):
             try:
-                async with client.stream("GET", url) as resp:
-                    if resp.status_code >= 500 and attempt == 0:
-                        raise RuntimeError(f"http {resp.status_code}")
-                    if resp.status_code >= 400:
-                        return None
-                    chunks: List[bytes] = []
-                    total = 0
-                    async for chunk in resp.aiter_bytes():
-                        chunks.append(chunk)
-                        total += len(chunk)
-                        if max_bytes and total >= max_bytes:
-                            break
-                    return _decode(b"".join(chunks), _charset(resp.headers.get("content-type", "")))
-            except Exception as exc:  # network / 5xx / timeout
-                last_exc = exc
-                if attempt == 0:
+                text, status = await self._read_once(client, url, max_bytes)
+                last_status = status
+                if text is not None:
+                    self._errors.pop(url, None)
+                    return text
+                if 400 <= status < 500 and status not in (407, 502, 503, 504):
+                    self._errors[url] = f"HTTP {status}"
+                    return None
+                if attempt < self._retries - 1:
                     await asyncio.sleep(0.4 + random.random() * 0.4)
                     continue
-        logger.debug(f"[kiss-info] GET failed {url}: {last_exc}")
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt < self._retries - 1:
+                    await asyncio.sleep(0.4 + random.random() * 0.4)
+                    continue
+                break
+        if self._proxy_url and not self._proxy_fallback_done:
+            self._proxy_fallback_done = True
+            logger.warning(f"[kiss-info] GET {url} 经代理失败（{last_exc or last_status}），尝试直连")
+            return await self._try_direct(url, max_bytes)
+        if last_status:
+            self._errors[url] = f"HTTP {last_status}"
+        else:
+            self._errors[url] = f"{type(last_exc).__name__}: {last_exc}"
+        logger.warning(f"[kiss-info] GET failed {url}: {self._errors[url]}")
         return None
 
     async def aclose(self) -> None:
         async with self._lock:
-            if self._client is not None:
-                try:
-                    await self._client.aclose()
-                except Exception:
-                    pass
-                self._client = None
-
+            await self._close_locked()
 
 # ============================================================================
 # 状态
@@ -565,6 +729,8 @@ class KissInfoPlugin(BasePlugin):
     def __init__(self, ctx, cfg: dict):
         super().__init__(ctx, cfg)
         self._http = _Http()
+        self._proxy_url: Optional[str] = None
+        self._proxy_source = "direct"
         self._wake = asyncio.Event()
         self._task: Optional[asyncio.Task] = None
         self._stopped = False
@@ -601,6 +767,8 @@ class KissInfoPlugin(BasePlugin):
         sec = self.plugin_cfg.get("section_main", {}) or {}
         sch = self.plugin_cfg.get("section_schedule", {}) or {}
         sch.pop("check_interval", None)  # v1 遗留字段：不再读取，也不再写回
+        fwd = self.plugin_cfg.get("section_forward", {}) or {}
+        net = self.plugin_cfg.get("section_network", {}) or {}
         srcs = self.plugin_cfg.get("section_sources", {}) or {}
 
         self.enabled = bool(sec.get("enabled", True))
@@ -617,6 +785,7 @@ class KissInfoPlugin(BasePlugin):
         self.push_debounce = _safe_int(sec.get("push_debounce_sec", 60), 60, 0, 3600)
         self.push_on_first_run = bool(sec.get("push_on_first_run", False))
         self.owner_ids = set(self._as_list(sec.get("owner_ids", [])))
+        self.admin_ids = set(self._as_list(sec.get("admin_ids", [])))
         self.detail_max_chars = _safe_int(sec.get("detail_max_chars", DEFAULT_DETAIL_CHARS),
                                           DEFAULT_DETAIL_CHARS, 200, 5000)
 
@@ -639,6 +808,24 @@ class KissInfoPlugin(BasePlugin):
 
         self.source_keys = [k for k in SOURCES if bool(srcs.get(f"src_{k}", True))]
         self.commands = self._as_list(sec.get("commands", ["/kiss"])) or ["/kiss"]
+
+        # 合并转发
+        self.forward_enabled = bool(fwd.get("forward_enabled", True))
+        self.forward_threshold = _safe_int(fwd.get("forward_threshold", 0), 0, 0, 100000)
+        self.forward_node_max_chars = _safe_int(fwd.get("forward_node_max_chars", 800), 800, 200, 3500)
+        self.forward_api_timeout = _safe_int(fwd.get("forward_api_timeout", 60), 60, 10, 180)
+        self.forward_fallback_plain = bool(fwd.get("forward_fallback_plain", True))
+        self.forward_header = bool(fwd.get("forward_header", True))
+        self.forward_append_guide = bool(fwd.get("forward_append_guide", True))
+        self.forward_guide_text = self._as_list(fwd.get("forward_guide_text", []))
+        if not isinstance(fwd.get("forward_guide_text"), list):
+            fwd["forward_guide_text"] = list(self.forward_guide_text)
+
+        # 网络
+        self.proxy_pref = str(net.get("proxy", "auto") or "auto").strip()
+        self.http_connect_timeout = _safe_int(net.get("http_connect_timeout", 10), 10, 3, 60)
+        self.http_read_timeout = _safe_int(net.get("http_read_timeout", 30), 30, 5, 120)
+        self.http_retries = _safe_int(net.get("http_retries", 2), 2, 1, 3)
 
         # 调度
         self._schedule, self._schedule_errors = parse_schedule(
@@ -709,17 +896,28 @@ class KissInfoPlugin(BasePlugin):
         self.legacy_cache_path = base / "kiss_info_cache.json"
         self._state = await asyncio.to_thread(self._load_state)
         self._sem = asyncio.Semaphore(4)
+        proxy_url, proxy_source = await asyncio.to_thread(resolve_proxy, self.proxy_pref)
+        self._proxy_url = proxy_url
+        self._proxy_source = proxy_source
+        await self._http.configure(
+            proxy_url, proxy_source,
+            connect_timeout=self.http_connect_timeout,
+            read_timeout=self.http_read_timeout,
+            retries=self.http_retries,
+        )
         self._sync_targets()
         self._recompute_timers(initial=True)
         self._refresh_dlc_keys()
         logger.info(
-            "[kiss-info] v2.0.0 loaded | llm_tool=%s cmd=%s auto=%s schedule=%s "
+            "[kiss-info] v%s loaded | llm_tool=%s cmd=%s auto=%s schedule=%s "
             "daily=%s@%s(always=%s) push=%s depth=%s sources=%s targets=%s",
-            self.enable_llm_tool, self.enable_command, self.auto_check,
+            VERSION, self.enable_llm_tool, self.enable_command, self.auto_check,
             self._schedule_preview(), self.daily_push, "/".join(self.daily_push_times),
             self.daily_push_always, self.push_mode, self.content_depth,
             self.source_keys, self.push_targets,
         )
+        logger.info("[kiss-info] proxy=%s (%s) forward=%s threshold=%s",
+                    proxy_url or "direct", proxy_source, self.forward_enabled, self.forward_threshold)
         if self._schedule_errors or self._digest_errors:
             for err in (self._schedule_errors + self._digest_errors)[:10]:
                 logger.warning(f"[kiss-info] 配置问题: {err}")
@@ -1044,7 +1242,7 @@ class KissInfoPlugin(BasePlugin):
         async with self._sem:
             return await self._http.get_text(url, max_bytes=max_bytes)
 
-    async def _fetch_dlc_items(self) -> Optional[List[Dict[str, Any]]]:
+    async def _fetch_dlc_items(self) -> Tuple[Optional[List[Dict[str, Any]]], int, str]:
         """DLC 分类页翻页：正常 1 页；一批全是新帖就继续翻，直到撞上已知条目或 10 页。
 
         这样同一轮新增 4 / 7 / 10 条 DLC 帖都能全部归类，不会只取第一页 3 条。
@@ -1059,7 +1257,8 @@ class KissInfoPlugin(BasePlugin):
             url = DLC_URL if page == 1 else f"{DLC_URL}&page={page}"
             raw = await self._get(url)
             if raw is None:
-                return (items, total_bytes) if items else (None, total_bytes)
+                err = self._http.last_error(url)
+                return (items, total_bytes, err) if items else (None, total_bytes, err)
             total_bytes += len(raw)
             page_items = await asyncio.to_thread(parse_diary_list, raw)
             if not page_items:
@@ -1070,7 +1269,7 @@ class KissInfoPlugin(BasePlugin):
                     items.append(item)
             if any(item["key"] in self._state["known"] for item in page_items):
                 break
-        return items, total_bytes
+        return items, total_bytes, ""
 
     async def _fetch_source(self, key: str) -> Dict[str, Any]:
         src = SOURCES[key]
@@ -1079,7 +1278,7 @@ class KissInfoPlugin(BasePlugin):
                 max_kb = self.version_page_max_kb
                 raw = await self._get(src["url"], max_bytes=max_kb * 1024 if max_kb else 0)
                 if raw is None:
-                    return {"key": key, "error": "抓取失败"}
+                    return {"key": key, "error": f"抓取失败: {self._http.last_error(src['url'])}"}
                 parsed = await asyncio.to_thread(parse_version_page, raw)
                 if (not parsed.get("versions") or not parsed.get("date")) and max_kb:
                     raw = await self._get(src["url"])
@@ -1091,9 +1290,9 @@ class KissInfoPlugin(BasePlugin):
                         "version": parsed["version"], "date": parsed.get("date", ""),
                         "bytes": len(raw or "")}
             if key == "dlc_shop":
-                items, nbytes = await self._fetch_dlc_items()
+                items, nbytes, err = await self._fetch_dlc_items()
                 if items is None:
-                    return {"key": key, "error": "抓取失败"}
+                    return {"key": key, "error": f"抓取失败: {err}"}
                 if not items:
                     return {"key": key, "error": "页面解析为空（可能改版）"}
                 for item in items:
@@ -1101,7 +1300,7 @@ class KissInfoPlugin(BasePlugin):
                 return {"key": key, "kind": "blog", "items": items, "bytes": nbytes}
             raw = await self._get(src["url"])
             if raw is None:
-                return {"key": key, "error": "抓取失败"}
+                return {"key": key, "error": f"抓取失败: {self._http.last_error(src['url'])}"}
             if key == "news":
                 items = await asyncio.to_thread(parse_kiss_index, raw)
             else:
@@ -1123,6 +1322,7 @@ class KissInfoPlugin(BasePlugin):
         src.setdefault("initialized", False)
         src["last_ok"] = int(now)
         src["fails"] = 0
+        src.pop("last_error", None)
         new_count = 0
         if snap.get("kind") == "version":
             versions = list(snap.get("versions") or [])
@@ -1239,17 +1439,23 @@ class KissInfoPlugin(BasePlugin):
                     snaps.sort(key=lambda s: 0 if s.get("key") == "dlc_shop" else 1)
         new_total = 0
         ok = err = 0
+        first_error = ""
         for snap in snaps:
             key = snap["key"]
             src = self._state["sources"].setdefault(key, {})
             if snap.get("error"):
                 err += 1
+                if not first_error:
+                    first_error = f"{key}: {snap['error']}"
                 fails = int(src.get("fails") or 0) + 1
                 src["fails"] = fails
                 gap = self._source_gap.get(key, 0) or self._min_interval
                 backoff = min(gap * (2 ** min(fails - 1, 5)), 3600)
                 src["next_due"] = int(now + max(gap, backoff))
-                logger.warning(f"[kiss-info] {key} 抓取失败({fails}): {snap['error']}")
+                src["last_error"] = str(snap["error"])[:200]
+                self._dirty = True
+                if fails == 1 or fails % 10 == 0:
+                    logger.warning(f"[kiss-info] {key} 抓取失败({fails}): {snap['error']}")
                 continue
             ok += 1
             new_total += self._apply_snapshot(snap, now, detect=True)
@@ -1266,6 +1472,9 @@ class KissInfoPlugin(BasePlugin):
             )
         else:
             logger.debug("[kiss-info] round ok=%d err=%d new=0 dur=%.1fs", ok, err, time.time() - t0)
+        if err:
+            logger.warning("[kiss-info] round ok=%d err=%d first=%s dur=%.1fs",
+                           ok, err, first_error, time.time() - t0)
 
     def _refresh_dlc_keys(self) -> None:
         if "dlc_shop" not in self.source_keys:
@@ -1293,6 +1502,220 @@ class KissInfoPlugin(BasePlugin):
         self._refresh_dlc_keys()
         if self._dirty:
             await self._save_state()
+
+    # ---------------- 合并转发 ----------------
+
+    def _cmd_prefix(self) -> str:
+        return self.commands[0] if self.commands else "/kiss"
+
+    def _guide_text(self) -> str:
+        if self.forward_guide_text:
+            return "\n".join(self.forward_guide_text)
+        p = self._cmd_prefix()
+        return "\n".join([
+            f"【{p} 用法】",
+            f"{p} 查 — 版本 + 最近公告",
+            f"{p} 详情 — 强制重抓，完整列表",
+            f"{p} 看 2775 — 单篇正文",
+            f"{p} 历史 202610 — 某月公告",
+            f"{p} 状态 — 运行状态 / 下次检查 / 错误",
+            f"{p} 测试 — 网络诊断（默认全部源）",
+            f"{p} 推送 123456 — 配置推送目标（需 admin）",
+            f"{p} 开 / 关 — 开关自动检查（需 admin）",
+        ])
+
+    @staticmethod
+    def _split_text(text: str, limit: int) -> List[str]:
+        if not text:
+            return [""]
+        if len(text) <= limit:
+            return [text]
+        chunks: List[str] = []
+        buf = ""
+        for line in text.split("\n"):
+            if len(buf) + len(line) + 1 <= limit:
+                buf = f"{buf}\n{line}" if buf else line
+                continue
+            if buf:
+                chunks.append(buf)
+            while len(line) > limit:
+                chunks.append(line[:limit])
+                line = line[limit:]
+            buf = line
+        if buf:
+            chunks.append(buf)
+        return chunks or [""]
+
+    def _card_texts(self, msgs: List[str], title: str, append_guide: bool) -> List[str]:
+        texts: List[str] = []
+        if title:
+            texts.append(title)
+        for msg in msgs:
+            parts = self._split_text(msg, self.forward_node_max_chars)
+            n = len(parts)
+            for i, part in enumerate(parts, 1):
+                texts.append(f"({i}/{n})\n{part}" if n > 1 else part)
+        if append_guide:
+            guide = self._guide_text()
+            if guide:
+                parts = self._split_text(guide, self.forward_node_max_chars)
+                n = len(parts)
+                for i, part in enumerate(parts, 1):
+                    texts.append(f"({i}/{n})\n{part}" if n > 1 else part)
+        return texts
+
+    @staticmethod
+    def _num(value):
+        try:
+            return int(value)
+        except Exception:
+            return value
+
+    def _node(self, text: str, name: str, uin: str, fmt: int = 0) -> dict:
+        uin_s = str(uin)
+        variants = [
+            {"type": "node", "data": {"name": name, "uin": uin_s, "content": text}},
+            {"type": "node", "data": {"name": name, "uin": uin_s,
+                                      "content": [{"type": "text", "data": {"text": text}}]}},
+            {"type": "node", "data": {"user_id": self._num(uin_s), "nickname": name,
+                                      "content": [{"type": "text", "data": {"text": text}}]}},
+        ]
+        return variants[fmt % len(variants)]
+
+    def _forward_target_info(self, target: str, self_id: str = ""):
+        parts = (target or "").split(":")
+        if len(parts) != 3:
+            return None
+        ada_name, st, tid = parts
+        try:
+            adapter = self.ctx.adapter_mgr.get_adapter(ada_name)
+        except Exception:
+            adapter = None
+        if adapter is None:
+            return None
+        get_client = getattr(adapter, "get_client", None)
+        if not callable(get_client):
+            return None
+        try:
+            client = get_client()
+        except Exception:
+            client = None
+        if client is None or not hasattr(client, "send_action"):
+            return None
+        if not self_id:
+            cfg = getattr(adapter, "config", {}) or {}
+            try:
+                self_id = str(cfg.get("self_id", "") or "")
+            except Exception:
+                self_id = ""
+        if not self_id:
+            try:
+                self_id = str(getattr(getattr(adapter, "bot", None), "self_id", "") or "")
+            except Exception:
+                self_id = ""
+        if not self_id or self_id == "0":
+            return None
+        nick = ""
+        bot = getattr(adapter, "bot", None)
+        if bot is not None:
+            try:
+                nick = str(getattr(bot, "self_nickname", "") or "")
+            except Exception:
+                nick = ""
+        if not nick:
+            cfg = getattr(adapter, "config", {}) or {}
+            try:
+                nick = str(cfg.get("nickname", "") or "")
+            except Exception:
+                nick = ""
+        if not nick:
+            nick = "KISS 情报"
+        return client, st == "gm", tid, self_id, nick[:32]
+
+    async def _send_forward(self, target: str, texts: List[str], *, self_id: str = "") -> bool:
+        if not texts:
+            return False
+        info = self._forward_target_info(target, self_id)
+        if info is None:
+            return False
+        client, is_group, tid, self_id, nick = info
+        if is_group:
+            primary = ("send_group_forward_msg", "group_id")
+            fallback = ("send_forward_msg", "group_id")
+        else:
+            primary = ("send_private_forward_msg", "user_id")
+            fallback = ("send_forward_msg", "user_id")
+        plan = [(0, primary), (1, primary), (2, primary), (0, fallback)]
+        try:
+            accepts_timeout = "timeout" in inspect.signature(client.send_action).parameters
+        except Exception:
+            accepts_timeout = False
+        for idx, (fmt, (action, id_key)) in enumerate(plan):
+            nodes = [self._node(t, nick, self_id, fmt) for t in texts]
+            params = {id_key: self._num(tid), "messages": nodes}
+            timeout = self.forward_api_timeout if idx == 0 else min(20, self.forward_api_timeout)
+            try:
+                if accepts_timeout:
+                    resp = await client.send_action(action, params, timeout=timeout)
+                else:
+                    resp = await client.send_action(action, params)
+            except Exception as exc:
+                logger.warning(f"[kiss-info] 合并转发 {action} 失败: {exc}")
+                if isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or "timeout" in str(exc).lower():
+                    return False
+                continue
+            if isinstance(resp, dict) and resp.get("status") == "failed":
+                logger.warning(
+                    f"[kiss-info] 合并转发 {action} failed: "
+                    f"{resp.get('message') or resp.get('wording') or resp.get('retcode')}"
+                )
+                continue
+            logger.info(f"[kiss-info] 合并转发 OK action={action} fmt={fmt} nodes={len(nodes)}")
+            return True
+        return False
+
+    def _should_forward(self, msgs: List[str]) -> bool:
+        if not self.forward_enabled:
+            return False
+        total = sum(len(m) for m in msgs)
+        if self.forward_threshold > 0 and len(msgs) == 1 and total < self.forward_threshold:
+            return False
+        return True
+
+    async def _send_command_reply(self, event, msgs: List[str], sub: str) -> None:
+        msgs = [m for m in msgs if m]
+        if not msgs:
+            return
+        if self._should_forward(msgs):
+            title = f"KISS 情报 · {self._cmd_prefix()} {sub} · {self._stamp()}" if self.forward_header else ""
+            append_guide = self.forward_append_guide and sub not in ("帮助", "help")
+            texts = self._card_texts(msgs, title, append_guide)
+            try:
+                target = event.session.sid
+            except Exception:
+                target = ""
+            self_id = str(getattr(getattr(event, "message", None), "self_id", "") or "")
+            if target and await self._send_forward(target, texts, self_id=self_id):
+                return
+            if not self.forward_fallback_plain:
+                await self._reply(event, "合并转发失败；可关闭 forward_enabled 或调大 forward_api_timeout")
+                return
+        for m in msgs:
+            await self._reply(event, m)
+
+    async def _send_raw(self, target: str, body: str, *, kind: str) -> bool:
+        if self.forward_enabled and body:
+            texts = self._card_texts([body], "", False)
+            if await self._send_forward(target, texts):
+                return True
+            # 自动推送绝不因为转发失败而丢情报：一律回退普通消息
+            logger.warning("[kiss-info] 自动推送合并转发失败，回退普通消息")
+        try:
+            await self.ctx.send_message_chain(target, MessageChain([Text(body)]))
+            return True
+        except Exception as exc:
+            logger.warning(f"[kiss-info] 普通投递失败 {target}: {exc}")
+            return False
 
     # ---------------- 推送 ----------------
 
@@ -1373,14 +1796,13 @@ class KissInfoPlugin(BasePlugin):
         raw_sent = False
         try:
             if self.push_mode == "raw" or self.push_also_raw:
-                await self.ctx.send_message_chain(target, MessageChain([Text(body)]))
-                raw_sent = True
+                raw_sent = await self._send_raw(target, body, kind=kind)
             if self.push_mode == "bot":
                 if prompt is None:
                     prompt = PUSH_PROMPT_CHANGE + body if kind == "change" else body
                 ok = await self._push_as_event(target, prompt)
                 if not ok and not raw_sent:
-                    await self.ctx.send_message_chain(target, MessageChain([Text(body)]))
+                    await self._send_raw(target, body, kind=kind)
                     return True
                 return bool(ok or raw_sent)
             return raw_sent
@@ -1820,6 +2242,10 @@ class KissInfoPlugin(BasePlugin):
         cmd = self._match_command(text)
         if cmd is None:
             return
+        sender = self._sender_id(event)
+        if not self._command_ok(sender):
+            event.discard()
+            return
         arg = text[len(cmd):].strip()
         try:
             await self._handle_cmd(event, arg)
@@ -1851,9 +2277,13 @@ class KissInfoPlugin(BasePlugin):
         except Exception as exc:
             logger.warning(f"[kiss-info] reply failed: {exc}")
 
-    def _owner_ok(self, uid: str) -> bool:
-        # 白名单：为空 = 不限制（所有人可用）；非空 = 只认列表里的 ID
+    def _command_ok(self, uid: str) -> bool:
+        # 指令白名单：为空 = 不限制（所有人可用）；非空 = 只认列表里的 ID
         return not self.owner_ids or str(uid) in self.owner_ids
+
+    def _admin_ok(self, uid: str) -> bool:
+        # 控制命令白名单：为空 = 没人可用（只能面板改）；非空 = 只认列表里的 ID
+        return bool(self.admin_ids) and str(uid) in self.admin_ids
 
     async def _handle_cmd(self, event: KiraMessageEvent, arg: str) -> None:
         sender = self._sender_id(event)
@@ -1871,16 +2301,15 @@ class KissInfoPlugin(BasePlugin):
             if len(parts) < 2:
                 msgs = ["用法：/kiss 看 2775"]
             else:
-                await self._reply(event, await self._tool_detail(parts[1]))
-                return
+                msgs = [await self._tool_detail(parts[1])]
         elif sub == "历史":
             if len(parts) < 2:
                 msgs = ["用法：/kiss 历史 YYYYMM（如 202608）"]
             else:
                 msgs = [await self._tool_month(parts[1], "", self.content_depth)]
         elif sub == "推送":
-            if not self._owner_ok(sender):
-                return  # 非白名单：静默忽略，不投递任何回复
+            if not self._admin_ok(sender):
+                return  # 控制命令白名单：空 = 没人可用；静默忽略
             if len(parts) < 2:
                 msgs = ["用法：/kiss 推送 群号 或 QQ号（可多个，空格分隔）"]
             else:
@@ -1893,21 +2322,59 @@ class KissInfoPlugin(BasePlugin):
                     await self._update_config({"push_targets": targets, "auto_check": True})
                     msgs = [f"已配置推送目标：{targets}，检测到新增时会推送"]
         elif sub == "开":
-            if not self._owner_ok(sender):
+            if not self._admin_ok(sender):
                 return
             await self._update_config({"auto_check": True})
             msgs = ["已开启自动检查" + ("" if self.push_targets else "（但还没配置推送目标）")]
         elif sub == "关":
-            if not self._owner_ok(sender):
+            if not self._admin_ok(sender):
                 return
             await self._update_config({"auto_check": False})
             msgs = ["已关闭自动检查"]
+        elif sub in ("测试", "test"):
+            msgs = [await self._network_test(parts[1] if len(parts) > 1 else "")]
         elif sub == "状态":
             msgs = [self._status_text()]
         else:
-            msgs = ["用法：/kiss 查 | 详情 | 看 <编号> | 历史 YYYYMM | 推送 <目标> | 开 | 关 | 状态"]
-        for m in msgs:
-            await self._reply(event, m)
+            sub = "帮助"
+            msgs = ["用法：/kiss 查 | 详情 | 看 <编号> | 历史 YYYYMM | 测试 [源] | 推送 <目标> | 开 | 关 | 状态"]
+        await self._send_command_reply(event, msgs, sub)
+
+    async def _network_test(self, arg: str) -> str:
+        arg = (arg or "").strip()
+        if arg and arg.lower() not in ("all", "全部"):
+            want = arg.lower()
+            keys = [k for k in self.source_keys
+                    if want == k.lower()
+                    or want == SOURCES[k]["name"].lower()
+                    or want in SOURCES[k]["name"].lower()]
+            if not keys:
+                names = "、".join(f"{k}（{SOURCES[k]['name']}）" for k in self.source_keys)
+                return f"没有叫「{arg}」的数据源；可选：{names}"
+        else:
+            keys = list(self.source_keys)
+        t0 = time.time()
+        results = await asyncio.gather(*(self._probe_source(k) for k in keys))
+        proxy_url, proxy_source = self._http.proxy_info()
+        lines = [
+            "网络测试",
+            f"代理：{self.proxy_pref} -> {proxy_url or '直连'}（{proxy_source}）",
+        ]
+        for key, (ok, detail) in zip(keys, results):
+            lines.append(f"- {SOURCES[key]['name']}：{detail}")
+        ok_n = sum(1 for ok, _ in results if ok)
+        lines.append(f"合计：{ok_n}/{len(keys)} 成功 / {time.time() - t0:.1f}s")
+        return "\n".join(lines)
+
+    async def _probe_source(self, key: str):
+        t0 = time.time()
+        snap = await self._source_snapshot(key)
+        dt = time.time() - t0
+        if snap.get("error"):
+            return False, f"失败 / {dt:.1f}s / {snap['error'][:160]}"
+        if snap.get("kind") == "version":
+            return True, f"OK / {dt:.1f}s / {snap.get('version')}（{snap.get('date') or '日期未知'}）"
+        return True, f"OK / {dt:.1f}s / {len(snap.get('items') or [])} 条 / {snap.get('bytes', 0)}B"
 
     @staticmethod
     def _normalize_target(raw: str, adapter: str) -> str:
@@ -1923,10 +2390,19 @@ class KissInfoPlugin(BasePlugin):
         return ""
 
     def _status_text(self) -> str:
-        lines = ["KISS 情报 v2.0.0"]
+        lines = [f"KISS 情报 v{VERSION}"]
         lines.append(f"启用：{'是' if self.enabled else '否'}｜自动检查：{'是' if self.auto_check else '否'}"
                      f"｜日报：{'每天 ' + ' / '.join(self.daily_push_times) if self.daily_push else '关'}"
                      f"{'（always）' if self.daily_push and self.daily_push_always else ''}")
+        lines.append(f"代理：{self.proxy_pref} -> {self._http.proxy_info()[0] or '直连'}（{self._http.proxy_info()[1]}）")
+        lines.append(
+            f"权限：owner_ids={len(self.owner_ids) if self.owner_ids else '空（所有人）'}"
+            f"｜admin_ids={len(self.admin_ids) if self.admin_ids else '空（控制命令关闭）'}"
+        )
+        lines.append(
+            f"转发：{'开' if self.forward_enabled else '关'}"
+            f"（threshold={self.forward_threshold}，节点≤{self.forward_node_max_chars}字）"
+        )
         now = time.time()
         if self.auto_check and self._task:
             nxt = self._next_round_at if self._next_round_at > now else now
@@ -1947,7 +2423,10 @@ class KissInfoPlugin(BasePlugin):
                 extra = " / ".join(src.get("latest_versions") or []) or "-"
             else:
                 extra = f"{len(src.get('items') or [])} 条"
-            lines.append(f"- {name}：{ok_at}（{extra}）" + (f" 失败{fails}次" if fails else ""))
+            line = f"- {name}：{ok_at}（{extra}）" + (f" 失败{fails}次" if fails else "")
+            if fails and src.get("last_error"):
+                line += f"｜最后错误：{str(src['last_error'])[:80]}"
+            lines.append(line)
         lines.append(f"待推送：{self._pending_count()}｜目标：{len(self.push_targets)}")
         if self.push_targets:
             for t in self.push_targets:
