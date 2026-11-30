@@ -223,7 +223,7 @@
         "type": "string",
         "name": "代理",
         "default": "auto",
-        "hint": "auto = 自动（显式配置 > 环境变量 > Windows 系统代理 > 本地 7890/7897/10809 > 直连）；direct = 强制直连；也可填 http://127.0.0.1:7890"
+        "hint": "auto = 自动发现（显式配置 > Windows 系统代理 > 环境变量 > 本地 7890/7897/10809）；初始直连，直连失败才用代理，成功线路保持；direct = 强制直连；也可填 http://127.0.0.1:7890"
       },
       "http_connect_timeout": {
         "type": "integer",

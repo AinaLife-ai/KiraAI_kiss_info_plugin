@@ -539,13 +539,14 @@ def resolve_proxy(pref: str) -> Tuple[Optional[str], str]:
         return None, "direct"
     if low and low != "auto":
         return _normalize_proxy(raw), "config"
+    # Windows 系统代理优先于环境变量：Clash「系统代理」是用户真实意图
+    system = _windows_system_proxy()
+    if system:
+        return system, "windows-system"
     for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
         value = os.environ.get(key, "").strip()
         if value:
             return _normalize_proxy(value), f"env:{key}"
-    system = _windows_system_proxy()
-    if system:
-        return system, "windows-system"
     for port in PROBE_PORTS:
         if _port_open("127.0.0.1", port):
             return f"http://127.0.0.1:{port}", f"local:{port}"
@@ -553,37 +554,48 @@ def resolve_proxy(pref: str) -> Tuple[Optional[str], str]:
 
 
 class _Http:
+    """HTTP client with a sticky active route.
+
+    初始线路：proxy=auto -> direct；显式 proxy -> proxy；proxy=direct -> direct。
+    请求：先试 active；失败才试另一条（只一次）；另一条成功则切过去并一直用；
+    两条都失败则报错，active 不变。没有冷却、没有定时切回。
+    """
+
     def __init__(self) -> None:
-        self._client = None
+        self._proxy_client = None
+        self._direct_client = None
         self._lock = asyncio.Lock()
         self._proxy_url: Optional[str] = None
         self._proxy_source = "direct"
+        self._active = "direct"
         self._connect_timeout = 10.0
         self._read_timeout = 30.0
         self._retries = 2
         self._errors: Dict[str, str] = {}
-        self._proxy_fallback_done = False
 
     async def configure(self, proxy: Optional[str], source: str, *,
+                        prefer_proxy: bool = False,
                         connect_timeout: float = 10.0, read_timeout: float = 30.0,
                         retries: int = 2) -> None:
         async with self._lock:
             await self._close_locked()
             self._proxy_url = proxy
             self._proxy_source = source
+            self._active = "proxy" if (proxy and prefer_proxy) else "direct"
             self._connect_timeout = max(3.0, float(connect_timeout))
             self._read_timeout = max(5.0, float(read_timeout))
             self._retries = max(1, min(3, int(retries)))
-            self._proxy_fallback_done = False
             self._errors.clear()
 
     async def _close_locked(self) -> None:
-        if self._client is not None:
-            try:
-                await self._client.aclose()
-            except Exception:
-                pass
-            self._client = None
+        for attr in ("_proxy_client", "_direct_client"):
+            client = getattr(self, attr)
+            if client is not None:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
 
     async def _build_client(self, proxy: Optional[str]):
         return httpx.AsyncClient(
@@ -596,25 +608,37 @@ class _Http:
                                   write=10.0, pool=5.0),
         )
 
-    async def _get_client(self):
+    async def _get_client(self, route: str):
         if httpx is None:
             return None
         async with self._lock:
-            if self._client is None:
-                try:
-                    self._client = await self._build_client(self._proxy_url)
-                except Exception as exc:
-                    logger.warning(f"[kiss-info] 代理客户端初始化失败（{self._proxy_url}）：{exc}；改直连")
-                    self._proxy_url = None
-                    self._proxy_source = "direct(client-fallback)"
-                    self._client = await self._build_client(None)
-            return self._client
-
-    def last_error(self, url: str) -> str:
-        return self._errors.get(url, "")
+            if route == "proxy":
+                if not self._proxy_url:
+                    return None
+                if self._proxy_client is None:
+                    try:
+                        self._proxy_client = await self._build_client(self._proxy_url)
+                    except Exception as exc:
+                        logger.warning(f"[kiss-info] 代理客户端初始化失败（{self._proxy_url}）：{exc}")
+                        return None
+                return self._proxy_client
+            if self._direct_client is None:
+                self._direct_client = await self._build_client(None)
+            return self._direct_client
 
     def proxy_info(self) -> Tuple[Optional[str], str]:
         return self._proxy_url, self._proxy_source
+
+    def active_route(self) -> str:
+        return self._active
+
+    def proxy_state(self) -> str:
+        if not self._proxy_url:
+            return "直连（未配置代理）"
+        return "代理（直连备用）" if self._active == "proxy" else "直连（代理备用）"
+
+    def last_error(self, url: str) -> str:
+        return self._errors.get(url, "")
 
     async def _read_once(self, client, url: str, max_bytes: int) -> Tuple[Optional[str], int]:
         async with client.stream("GET", url) as resp:
@@ -629,68 +653,90 @@ class _Http:
                     break
             return _decode(b"".join(chunks), _charset(resp.headers.get("content-type", ""))), resp.status_code
 
-    async def _try_direct(self, url: str, max_bytes: int) -> Optional[str]:
-        async with self._lock:
-            await self._close_locked()
-            self._proxy_url = None
-            self._proxy_source = "direct(after-fallback)"
-            try:
-                self._client = await self._build_client(None)
-            except Exception as exc:
-                self._errors[url] = f"direct client: {type(exc).__name__}: {exc}"
-                return None
-            client = self._client
-        try:
-            text, status = await self._read_once(client, url, max_bytes)
-            if text is not None:
-                self._errors.pop(url, None)
-                logger.warning("[kiss-info] 代理请求失败，已自动改为直连（本会话生效）")
-                return text
-            self._errors[url] = f"HTTP {status}"
-            return None
-        except Exception as exc:
-            self._errors[url] = f"{type(exc).__name__}: {exc}"
-            return None
+    @staticmethod
+    def _is_proxy_failure(status: int) -> bool:
+        return status in (407, 502, 503, 504)
 
-    async def get_text(self, url: str, *, max_bytes: int = 0) -> Optional[str]:
-        client = await self._get_client()
+    async def _try_route(self, route: str, url: str, max_bytes: int,
+                         attempts: int) -> Tuple[Optional[str], str, bool]:
+        """Returns (text, reason, site_error). site_error=True 表示站点 4xx，不是线路问题。"""
+        client = await self._get_client(route)
         if client is None:
-            text = await asyncio.to_thread(_urllib_get, url, max_bytes)
-            if text is None:
-                self._errors[url] = "urllib failed"
-            return text
+            return None, "client unavailable", False
         last_exc = None
         last_status = 0
-        for attempt in range(self._retries):
+        for attempt in range(attempts):
             try:
                 text, status = await self._read_once(client, url, max_bytes)
                 last_status = status
                 if text is not None:
-                    self._errors.pop(url, None)
-                    return text
-                if 400 <= status < 500 and status not in (407, 502, 503, 504):
-                    self._errors[url] = f"HTTP {status}"
-                    return None
-                if attempt < self._retries - 1:
+                    return text, "", False
+                if 400 <= status < 500 and not self._is_proxy_failure(status):
+                    return None, f"HTTP {status}", True
+                if attempt < attempts - 1:
                     await asyncio.sleep(0.4 + random.random() * 0.4)
                     continue
                 break
             except Exception as exc:
                 last_exc = exc
-                if attempt < self._retries - 1:
+                if attempt < attempts - 1:
                     await asyncio.sleep(0.4 + random.random() * 0.4)
                     continue
                 break
-        if self._proxy_url and not self._proxy_fallback_done:
-            self._proxy_fallback_done = True
-            logger.warning(f"[kiss-info] GET {url} 经代理失败（{last_exc or last_status}），尝试直连")
-            return await self._try_direct(url, max_bytes)
-        if last_status:
-            self._errors[url] = f"HTTP {last_status}"
-        else:
-            self._errors[url] = f"{type(last_exc).__name__}: {last_exc}"
+        reason = f"{type(last_exc).__name__}: {last_exc}" if last_exc is not None else f"HTTP {last_status}"
+        return None, reason, False
+
+    async def get_text(self, url: str, *, max_bytes: int = 0) -> Optional[str]:
+        if httpx is None:
+            text = await asyncio.to_thread(_urllib_get, url, max_bytes)
+            if text is None:
+                self._errors[url] = "urllib failed"
+            return text
+        routes = [self._active]
+        other = "direct" if self._active == "proxy" else "proxy"
+        if other == "proxy" and not self._proxy_url:
+            other = ""
+        if other:
+            routes.append(other)
+
+        errors: List[str] = []
+        for idx, route in enumerate(routes):
+            text, reason, site_error = await self._try_route(
+                route, url, max_bytes, self._retries if idx == 0 else 1)
+            if text is not None:
+                if route != self._active:
+                    logger.info(f"[kiss-info] 线路切换：{self._active} -> {route}（原线路失败）")
+                    self._active = route
+                self._errors.pop(url, None)
+                return text
+            label = "代理" if route == "proxy" else "直连"
+            errors.append(f"{label}: {reason}")
+            if site_error:
+                # 站点 4xx：换线路也没用，直接返回
+                self._errors[url] = errors[-1]
+                return None
+        self._errors[url] = " | ".join(errors) or "抓取失败"
         logger.warning(f"[kiss-info] GET failed {url}: {self._errors[url]}")
         return None
+
+    async def probe_route(self, route: str, url: str, timeout: float = 8.0) -> Tuple[bool, str]:
+        """只读探测一条线路，不改变 active。"""
+        if route == "proxy" and not self._proxy_url:
+            return False, "未配置代理"
+        client = await self._get_client(route)
+        if client is None:
+            return False, "无法创建客户端"
+        t0 = time.time()
+        try:
+            text, status = await asyncio.wait_for(self._read_once(client, url, 0), timeout)
+            dt = time.time() - t0
+            if text is not None:
+                return True, f"OK HTTP {status} / {dt:.1f}s"
+            if 400 <= status < 500 and not self._is_proxy_failure(status):
+                return True, f"HTTP {status}（可达，站点拒绝） / {dt:.1f}s"
+            return False, f"HTTP {status} / {dt:.1f}s"
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc} / {time.time() - t0:.1f}s"
 
     async def aclose(self) -> None:
         async with self._lock:
@@ -899,8 +945,9 @@ class KissInfoPlugin(BasePlugin):
         proxy_url, proxy_source = await asyncio.to_thread(resolve_proxy, self.proxy_pref)
         self._proxy_url = proxy_url
         self._proxy_source = proxy_source
+        prefer_proxy = self.proxy_pref.strip().lower() not in ("", "auto", "direct", "none", "off")
         await self._http.configure(
-            proxy_url, proxy_source,
+            proxy_url, proxy_source, prefer_proxy=prefer_proxy,
             connect_timeout=self.http_connect_timeout,
             read_timeout=self.http_read_timeout,
             retries=self.http_retries,
@@ -916,8 +963,10 @@ class KissInfoPlugin(BasePlugin):
             self.daily_push_always, self.push_mode, self.content_depth,
             self.source_keys, self.push_targets,
         )
-        logger.info("[kiss-info] proxy=%s (%s) forward=%s threshold=%s",
-                    proxy_url or "direct", proxy_source, self.forward_enabled, self.forward_threshold)
+        logger.info("[kiss-info] proxy=%s (%s) prefer=%s forward=%s threshold=%s",
+                    proxy_url or "direct", proxy_source,
+                    "proxy" if prefer_proxy else "direct",
+                    self.forward_enabled, self.forward_threshold)
         if self._schedule_errors or self._digest_errors:
             for err in (self._schedule_errors + self._digest_errors)[:10]:
                 logger.warning(f"[kiss-info] 配置问题: {err}")
@@ -2353,15 +2402,22 @@ class KissInfoPlugin(BasePlugin):
                 return f"没有叫「{arg}」的数据源；可选：{names}"
         else:
             keys = list(self.source_keys)
+        probes = [("直连", "direct")]
+        proxy_url, proxy_source = self._http.proxy_info()
+        if proxy_url:
+            probes.append(("代理", "proxy"))
+        probe_results = await asyncio.gather(
+            *(self._http.probe_route(route, BLOG_URL) for _, route in probes)
+        )
+        lines = ["网络测试"]
+        for (label, _), (ok, detail) in zip(probes, probe_results):
+            extra = f"（{proxy_source}）" if label == "代理" else ""
+            lines.append(f"{label}探测：{'OK' if ok else '失败'} / {detail}{extra}")
         t0 = time.time()
         results = await asyncio.gather(*(self._probe_source(k) for k in keys))
-        proxy_url, proxy_source = self._http.proxy_info()
-        lines = [
-            "网络测试",
-            f"代理：{self.proxy_pref} -> {proxy_url or '直连'}（{proxy_source}）",
-        ]
         for key, (ok, detail) in zip(keys, results):
             lines.append(f"- {SOURCES[key]['name']}：{detail}")
+        lines.append(f"线路：{self._http.proxy_state()}（proxy={self.proxy_pref} -> {proxy_url or '无'}）")
         ok_n = sum(1 for ok, _ in results if ok)
         lines.append(f"合计：{ok_n}/{len(keys)} 成功 / {time.time() - t0:.1f}s")
         return "\n".join(lines)
@@ -2394,7 +2450,8 @@ class KissInfoPlugin(BasePlugin):
         lines.append(f"启用：{'是' if self.enabled else '否'}｜自动检查：{'是' if self.auto_check else '否'}"
                      f"｜日报：{'每天 ' + ' / '.join(self.daily_push_times) if self.daily_push else '关'}"
                      f"{'（always）' if self.daily_push and self.daily_push_always else ''}")
-        lines.append(f"代理：{self.proxy_pref} -> {self._http.proxy_info()[0] or '直连'}（{self._http.proxy_info()[1]}）")
+        purl, psrc = self._http.proxy_info()
+        lines.append(f"线路：{self._http.proxy_state()}（proxy={self.proxy_pref} -> {purl or '无'}，来源={psrc}）")
         lines.append(
             f"权限：owner_ids={len(self.owner_ids) if self.owner_ids else '空（所有人）'}"
             f"｜admin_ids={len(self.admin_ids) if self.admin_ids else '空（控制命令关闭）'}"
